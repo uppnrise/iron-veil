@@ -11,3 +11,5 @@ Released 2026-12-22.
 ## Verification
 
 Authenticated Snyk web dependency scan reported zero vulnerabilities. All 20 frontend tests passed.
+
+The release script also passed Rust formatting, Clippy, tests and the production frontend build. The packaged binary is for macOS arm64; the included web build can be started with `npm ci` and `npm start` in its `web` directory.

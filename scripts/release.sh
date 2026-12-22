@@ -322,7 +322,10 @@ cp "target/release/$BINARY_NAME" "$PACKAGE_DIR/"
 # Copy configuration
 log_step "Copying configuration files..."
 cp proxy.yaml "$PACKAGE_DIR/"
-cp README.md "$PACKAGE_DIR/"
+cp README.md LICENSE "$PACKAGE_DIR/"
+if [ -f "RELEASE_NOTES_v${VERSION}.md" ]; then
+    cp "RELEASE_NOTES_v${VERSION}.md" "$PACKAGE_DIR/RELEASE_NOTES.md"
+fi
 
 # Copy certificates directory (structure only, user generates certs)
 log_step "Copying scripts and certificate generator..."
@@ -335,9 +338,9 @@ echo "# Place your TLS certificates here" > "$PACKAGE_DIR/certs/README.md"
 if [ "$SKIP_WEB" = false ] && [ -d "$WEB_DIR/.next" ]; then
     log_step "Copying web frontend..."
     mkdir -p "$PACKAGE_DIR/web"
-    cp -r "$WEB_DIR/.next" "$PACKAGE_DIR/web/"
+    tar -C "$WEB_DIR" --exclude=.next/cache --exclude=.next/dev -cf - .next | tar -C "$PACKAGE_DIR/web" -xf -
     cp -r "$WEB_DIR/public" "$PACKAGE_DIR/web/" 2>/dev/null || true
-    cp "$WEB_DIR/package.json" "$PACKAGE_DIR/web/"
+    cp "$WEB_DIR/package.json" "$WEB_DIR/package-lock.json" "$PACKAGE_DIR/web/"
     cp "$WEB_DIR/next.config.ts" "$PACKAGE_DIR/web/"
 fi
 
