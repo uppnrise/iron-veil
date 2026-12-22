@@ -5,7 +5,7 @@
 # Builds, tests, and packages releases
 #######################################
 
-set -e  # Exit on error
+set -eo pipefail  # Exit on error, including failed pipeline commands
 
 # Colors for output
 GREEN='\033[0;32m'
@@ -257,10 +257,8 @@ if [ "$SKIP_TESTS" = false ]; then
     
     log_step "Running Rust tests..."
     if ! cargo test 2>&1 | tee /tmp/test-output.txt | tail -20; then
-        if grep -q "FAILED" /tmp/test-output.txt; then
-            log_error "Tests failed."
-            exit 1
-        fi
+        log_error "Tests failed."
+        exit 1
     fi
     
     # Check if tests actually passed
