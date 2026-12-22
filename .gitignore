@@ -15,3 +15,6 @@
 # Certificates (generated locally)
 /certs/
 
+
+# Generated release archives
+/dist/
