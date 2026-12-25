@@ -1,7 +1,8 @@
 use crate::audit::{AuditEventType, AuditLogger, AuditOutcome, AuthMethod};
-use crate::config::MaskingRule;
+use crate::config::{ApiConfig, MaskingRule};
 use crate::db_scanner::{DbScanner, ScanConfig, ScanError};
 use crate::state::{AppState, DbProtocol};
+use axum::http::{HeaderName, HeaderValue, Method};
 use axum::{
     Json, Router,
     body::Body,
@@ -15,9 +16,10 @@ use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashSet;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::Ordering;
-use tower_http::cors::CorsLayer;
+use subtle::ConstantTimeEq;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
 
 /// JWT Claims structure
@@ -30,6 +32,84 @@ struct Claims {
     /// Issued at (Unix timestamp)
     #[serde(default)]
     iat: usize,
+}
+
+/// Constant-time equality for secrets (length differences return false).
+fn keys_equal(provided: &str, expected: &str) -> bool {
+    provided.as_bytes().ct_eq(expected.as_bytes()).into()
+}
+
+/// True when the API requires a non-empty API key or JWT secret.
+/// Empty strings count as "not configured".
+pub fn auth_configured(api: Option<&ApiConfig>) -> bool {
+    api.is_some_and(|a| {
+        a.api_key.as_deref().is_some_and(|k| !k.is_empty())
+            || a.jwt_secret.as_deref().is_some_and(|k| !k.is_empty())
+    })
+}
+
+/// Refuses to expose an unauthenticated management API beyond loopback
+/// unless the operator explicitly opted in.
+pub fn validate_api_bind(
+    bind: IpAddr,
+    auth_configured: bool,
+    allow_unauthenticated: bool,
+) -> Result<(), String> {
+    if bind.is_loopback() || auth_configured || allow_unauthenticated {
+        return Ok(());
+    }
+    Err(format!(
+        "Refusing to bind the management API to {bind} without authentication. \
+         Set `api.api_key` or `api.jwt_secret` in the config, bind to 127.0.0.1, \
+         or pass --allow-unauthenticated-api (development only)."
+    ))
+}
+
+const DEFAULT_CORS_ORIGINS: [&str; 2] = ["http://localhost:3000", "http://127.0.0.1:3000"];
+
+/// Builds the CORS layer from the `api.cors_allowed_origins` config entry.
+pub fn cors_layer_from_config(config: &crate::config::AppConfig) -> Result<CorsLayer, String> {
+    let origins = config
+        .api
+        .as_ref()
+        .map(|a| a.cors_allowed_origins.clone())
+        .unwrap_or_default();
+    build_cors_layer(&origins)
+}
+
+/// Builds the CORS layer from an explicit origin allow-list.
+fn build_cors_layer(origins: &[String]) -> Result<CorsLayer, String> {
+    let mut values = Vec::new();
+    if origins.is_empty() {
+        for o in DEFAULT_CORS_ORIGINS {
+            values.push(HeaderValue::from_static(o));
+        }
+    } else {
+        for o in origins {
+            let valid = (o.starts_with("http://") || o.starts_with("https://"))
+                && !o.ends_with('/')
+                && !o.contains('*')
+                && !o.contains(char::is_whitespace)
+                && o.split_once("://")
+                    .is_some_and(|(_, rest)| !rest.is_empty() && !rest.contains('/'));
+            if !valid {
+                return Err(format!(
+                    "Invalid api.cors_allowed_origins entry {o:?}: expected an origin like https://ui.example.com (no wildcard, path or trailing slash)"
+                ));
+            }
+            values.push(
+                HeaderValue::from_str(o).map_err(|e| format!("Invalid CORS origin {o:?}: {e}"))?,
+            );
+        }
+    }
+    Ok(CorsLayer::new()
+        .allow_origin(AllowOrigin::list(values))
+        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+        .allow_headers([
+            HeaderName::from_static("content-type"),
+            HeaderName::from_static("authorization"),
+            HeaderName::from_static("x-api-key"),
+        ]))
 }
 
 /// Validates a JWT token and returns the claims if valid
@@ -49,11 +129,11 @@ async fn api_auth(State(state): State<AppState>, request: Request<Body>, next: N
     let method = request.method().to_string();
 
     let api_config = config.api.as_ref();
-    let api_key = api_config.and_then(|c| c.api_key.as_ref());
-    let jwt_secret = api_config.and_then(|c| c.jwt_secret.as_ref());
+    let api_key = api_config.and_then(|c| c.api_key.as_ref().filter(|k| !k.is_empty()));
+    let jwt_secret = api_config.and_then(|c| c.jwt_secret.as_ref().filter(|k| !k.is_empty()));
 
-    // If neither API key nor JWT is configured, allow all requests
-    if api_key.is_none() && jwt_secret.is_none() {
+    // If neither API key nor JWT is configured (or both are empty), allow all requests
+    if !auth_configured(api_config) {
         drop(config);
         return next.run(request).await;
     }
@@ -65,7 +145,7 @@ async fn api_auth(State(state): State<AppState>, request: Request<Body>, next: N
             .get("X-API-Key")
             .and_then(|v| v.to_str().ok())
     {
-        if provided_key == expected_key {
+        if keys_equal(provided_key, expected_key) {
             drop(config);
             // Log successful API key auth
             state
@@ -160,8 +240,8 @@ async fn api_auth(State(state): State<AppState>, request: Request<Body>, next: N
     // No valid authentication provided
     let config = state.config.read().await;
     let api_config = config.api.as_ref();
-    let api_key = api_config.and_then(|c| c.api_key.as_ref());
-    let jwt_secret = api_config.and_then(|c| c.jwt_secret.as_ref());
+    let api_key = api_config.and_then(|c| c.api_key.as_ref().filter(|k| !k.is_empty()));
+    let jwt_secret = api_config.and_then(|c| c.jwt_secret.as_ref().filter(|k| !k.is_empty()));
     let auth_methods: Vec<&str> = [
         api_key.map(|_| "X-API-Key header"),
         jwt_secret.map(|_| "Authorization: Bearer <token>"),
@@ -180,7 +260,12 @@ async fn api_auth(State(state): State<AppState>, request: Request<Body>, next: N
         .into_response()
 }
 
-pub async fn start_api_server(port: u16, state: AppState) -> anyhow::Result<()> {
+pub async fn start_api_server(
+    bind: IpAddr,
+    port: u16,
+    state: AppState,
+    cors: CorsLayer,
+) -> anyhow::Result<()> {
     // Public routes (no auth required)
     let public_routes = Router::new()
         .route("/health", get(health_check))
@@ -207,10 +292,10 @@ pub async fn start_api_server(port: u16, state: AppState) -> anyhow::Result<()> 
         .merge(public_routes)
         .merge(protected_routes)
         .layer(TraceLayer::new_for_http())
-        .layer(CorsLayer::permissive())
+        .layer(cors)
         .with_state(state);
 
-    let addr = SocketAddr::from(([0, 0, 0, 0], port));
+    let addr = SocketAddr::new(bind, port);
     tracing::info!("Management API listening on {}", addr);
 
     let listener = tokio::net::TcpListener::bind(addr)
@@ -832,6 +917,177 @@ mod tests {
     use axum::extract::State;
     use tempfile::{NamedTempFile, tempdir};
 
+    async fn call_protected(state: AppState, api_key_header: Option<&str>) -> StatusCode {
+        use tower::ServiceExt;
+        let app = Router::new()
+            .route("/rules", get(|| async { "ok" }))
+            .layer(middleware::from_fn_with_state(state, api_auth));
+        let mut req = Request::builder().uri("/rules");
+        if let Some(k) = api_key_header {
+            req = req.header("X-API-Key", k);
+        }
+        app.oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+            .status()
+    }
+
+    fn state_with_api(key: Option<&str>, jwt: Option<&str>) -> AppState {
+        let config = AppConfig {
+            api: Some(api_cfg(key, jwt)),
+            ..Default::default()
+        };
+        AppState::new_for_test(config, "proxy.yaml".to_string())
+    }
+
+    #[tokio::test]
+    async fn api_auth_enforces_configured_key() {
+        let state = state_with_api(Some("good-key"), None);
+        assert_eq!(
+            call_protected(state.clone(), None).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            call_protected(state.clone(), Some("bad")).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            call_protected(state.clone(), Some("")).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            call_protected(state, Some("good-key")).await,
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn api_auth_empty_key_with_jwt_does_not_accept_empty_header() {
+        let state = state_with_api(Some(""), Some("jwt-secret"));
+        assert_eq!(
+            call_protected(state.clone(), Some("")).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(call_protected(state, None).await, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn api_auth_is_open_only_when_nothing_is_configured() {
+        assert_eq!(
+            call_protected(state_with_api(Some(""), Some("")), None).await,
+            StatusCode::OK
+        );
+        let no_api = AppState::new_for_test(AppConfig::default(), "proxy.yaml".to_string());
+        assert_eq!(call_protected(no_api, None).await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn reload_cannot_remove_auth_while_api_is_exposed() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("proxy.yaml");
+        std::fs::write(&path, "rules: []\n").unwrap();
+        let config = AppConfig {
+            api: Some(api_cfg(Some("k"), None)),
+            ..Default::default()
+        };
+        let state = AppState::new_for_test(config, path.to_string_lossy().to_string());
+        state.api_auth_required.store(true, Ordering::Relaxed);
+
+        let err = state.reload_config().await.unwrap_err();
+        assert!(err.contains("removes api_key"), "{err}");
+        assert!(auth_configured(state.config.read().await.api.as_ref()));
+
+        // Loopback / explicit opt-in: reload is allowed
+        state.api_auth_required.store(false, Ordering::Relaxed);
+        assert!(state.reload_config().await.is_ok());
+    }
+
+    #[test]
+    fn keys_equal_matches_identical() {
+        assert!(keys_equal("secret-key", "secret-key"));
+    }
+
+    #[test]
+    fn keys_equal_rejects_different_same_length() {
+        assert!(!keys_equal("secret-kez", "secret-key"));
+    }
+
+    #[test]
+    fn keys_equal_rejects_different_length_and_prefix() {
+        assert!(!keys_equal("secret", "secret-key"));
+        assert!(!keys_equal("secret-key-extra", "secret-key"));
+        assert!(!keys_equal("", "secret-key"));
+    }
+
+    #[test]
+    fn keys_equal_handles_non_ascii() {
+        assert!(keys_equal("ключ", "ключ"));
+        assert!(!keys_equal("ключ", "kluch"));
+    }
+
+    fn api_cfg(key: Option<&str>, jwt: Option<&str>) -> ApiConfig {
+        ApiConfig {
+            api_key: key.map(String::from),
+            jwt_secret: jwt.map(String::from),
+            cors_allowed_origins: vec![],
+        }
+    }
+
+    #[test]
+    fn auth_configured_ignores_empty_strings() {
+        assert!(!auth_configured(None));
+        assert!(!auth_configured(Some(&api_cfg(None, None))));
+        assert!(!auth_configured(Some(&api_cfg(Some(""), Some("")))));
+        assert!(auth_configured(Some(&api_cfg(Some("k"), None))));
+        assert!(auth_configured(Some(&api_cfg(None, Some("s")))));
+    }
+
+    #[test]
+    fn validate_api_bind_allows_loopback_without_auth() {
+        assert!(validate_api_bind("127.0.0.1".parse().unwrap(), false, false).is_ok());
+        assert!(validate_api_bind("::1".parse().unwrap(), false, false).is_ok());
+    }
+
+    #[test]
+    fn validate_api_bind_rejects_exposed_without_auth() {
+        for ip in ["0.0.0.0", "::", "192.168.1.10", "10.0.0.5"] {
+            let err = validate_api_bind(ip.parse().unwrap(), false, false).unwrap_err();
+            assert!(err.contains("--allow-unauthenticated-api"), "{ip}: {err}");
+        }
+    }
+
+    #[test]
+    fn validate_api_bind_allows_exposed_with_auth_or_opt_in() {
+        assert!(validate_api_bind("0.0.0.0".parse().unwrap(), true, false).is_ok());
+        assert!(validate_api_bind("0.0.0.0".parse().unwrap(), false, true).is_ok());
+    }
+
+    #[test]
+    fn cors_defaults_and_valid_origins_are_accepted() {
+        assert!(build_cors_layer(&[]).is_ok());
+        assert!(build_cors_layer(&["https://ui.example.com".to_string()]).is_ok());
+        assert!(build_cors_layer(&["http://localhost:8080".to_string()]).is_ok());
+    }
+
+    #[test]
+    fn cors_rejects_wildcards_and_malformed_origins() {
+        for bad in [
+            "*",
+            "",
+            "https://ui.example.com/",
+            "not a url",
+            "https://*.example.com",
+            "ftp://x.com",
+            "https://x.com/path",
+            "https://",
+        ] {
+            assert!(
+                build_cors_layer(&[bad.to_string()]).is_err(),
+                "{bad:?} should be rejected"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn test_health_check() {
         let config = AppConfig::default();
@@ -873,6 +1129,7 @@ mod tests {
             api: Some(ApiConfig {
                 api_key: Some("my-secret-key".to_string()),
                 jwt_secret: None,
+                cors_allowed_origins: vec![],
             }),
             ..Default::default()
         };
@@ -974,6 +1231,7 @@ mod tests {
             api: Some(ApiConfig {
                 api_key: None,
                 jwt_secret: Some("my-jwt-secret".to_string()),
+                cors_allowed_origins: vec![],
             }),
             ..Default::default()
         };
@@ -1004,6 +1262,7 @@ mod tests {
             limits: None,
             health_check: None,
             audit: None,
+            logging: None,
         };
         let state = AppState::new_for_test(config, "proxy.yaml".to_string());
 
@@ -1034,6 +1293,7 @@ mod tests {
             limits: None,
             health_check: None,
             audit: None,
+            logging: None,
         };
         let state = AppState::new_for_test(config, config_path);
 
@@ -1068,6 +1328,7 @@ mod tests {
             limits: None,
             health_check: None,
             audit: None,
+            logging: None,
         };
         let state = AppState::new_for_test(config, config_path);
 
@@ -1218,6 +1479,7 @@ mod tests {
             limits: None,
             health_check: None,
             audit: None,
+            logging: None,
         };
         let state = AppState::new_for_test(config, "proxy.yaml".to_string());
 
@@ -1339,6 +1601,7 @@ mod tests {
             limits: None,
             health_check: None,
             audit: None,
+            logging: None,
         };
         let state = AppState::new_for_test(config, "proxy.yaml".to_string());
 

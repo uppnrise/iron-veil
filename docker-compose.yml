@@ -4,14 +4,16 @@ services:
     build: .
     ports:
       - "6543:6543"
-      - "3001:3001"
+      - "127.0.0.1:3001:3001"
     depends_on:
       - postgres
     environment:
       - RUST_LOG=info
     volumes:
       - ./proxy.yaml:/usr/local/bin/proxy.yaml
-    command: ["./iron-veil", "--upstream-host", "postgres", "--upstream-port", "5432", "--config", "proxy.yaml", "--api-port", "3001"]
+    # Development only: the API is published without authentication. Set api.api_key
+    # in proxy.yaml and drop --allow-unauthenticated-api for anything shared.
+    command: ["./iron-veil", "--upstream-host", "postgres", "--upstream-port", "5432", "--config", "proxy.yaml", "--api-port", "3001", "--api-bind", "0.0.0.0", "--allow-unauthenticated-api"]
 
   # The Upstream Database (Production Simulation)
   postgres:

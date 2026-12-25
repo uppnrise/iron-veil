@@ -64,6 +64,9 @@
 
 2.  **Verify the Management API**:
     Open [http://localhost:3001/health](http://localhost:3001/health) to confirm proxy and upstream status.
+    The compose file publishes the API on `127.0.0.1` only and starts it without authentication (development only).
+
+    > **Running the image without compose:** the image starts the API with `--api-bind 0.0.0.0`, which requires authentication. Mount a config that sets `api.api_key` (or `api.jwt_secret`), e.g. `docker run -v ./proxy.yaml:/usr/local/bin/proxy.yaml ...`; with the shipped `proxy.yaml` (`api: null`) the container refuses to start and logs why.
 
 3.  **Connect to the Proxy (PostgreSQL)**:
     ```bash
@@ -102,6 +105,9 @@ Options:
       --upstream-port <UPSTREAM_PORT>  Upstream database port [default: 5432]
       --config <CONFIG>                Path to configuration file [default: proxy.yaml]
       --api-port <API_PORT>            Management API port [default: 3001]
+      --api-bind <IP>                  Management API bind address [default: 127.0.0.1]
+      --allow-unauthenticated-api      Allow a non-loopback API bind without api_key/jwt_secret
+                                       (development only)
       --protocol <PROTOCOL>            Database protocol to proxy [default: postgres]
                                        [possible values: postgres, mysql]
       --shutdown-timeout <SECONDS>     Graceful shutdown timeout [default: 30]
@@ -132,6 +138,11 @@ telemetry:
 api:
   api_key: "your-secret-key"  # Optional: protects endpoints via X-API-Key header
   jwt_secret: "your-jwt-secret"  # Optional: allows Authorization: Bearer <token>
+  cors_allowed_origins: []  # Browser origins allowed to call the API (default: http://localhost:3000, http://127.0.0.1:3000); restart required
+
+# Logging (what real data may appear in GET /logs)
+logging:
+  include_original: false  # default false: original values are "[redacted]" and SQL literals become ?
 
 # Connection Limits
 limits:
@@ -195,7 +206,13 @@ rules:
 
 ## Management API
 
-The management API runs on port 3001 by default.
+The management API runs on port 3001 and binds to `127.0.0.1` by default.
+
+**Security defaults (v0.1.5):**
+- To listen on another address (for example inside a container) use `--api-bind 0.0.0.0`. IronVeil refuses to start in that case unless `api.api_key` or `api.jwt_secret` is set. `--allow-unauthenticated-api` overrides this check and is meant for local development only.
+- Without `api_key`/`jwt_secret`, anyone who can reach the API can change masking rules, disable masking and read logs.
+- CORS only allows the bundled web UI origins unless `api.cors_allowed_origins` lists others.
+- `GET /logs` no longer contains original (unmasked) values or SQL literals unless `logging.include_original: true`.
 
 ### Public Endpoints (No Auth Required)
 | Endpoint | Method | Description |

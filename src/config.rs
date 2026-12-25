@@ -21,6 +21,17 @@ pub struct AppConfig {
     pub health_check: Option<HealthCheckConfig>,
     #[serde(default)]
     pub audit: Option<AuditConfig>,
+    #[serde(default)]
+    pub logging: Option<LoggingConfig>,
+}
+
+/// Controls how much real data may appear in logs served by the management API.
+#[derive(Debug, Deserialize, Serialize, Clone, Default)]
+pub struct LoggingConfig {
+    /// Include (a truncated preview of) the original, unmasked value and full
+    /// SQL text in `/logs`. Defaults to `false`; enable only for local debugging.
+    #[serde(default)]
+    pub include_original: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -48,6 +59,20 @@ pub struct LimitsConfig {
     /// Max time to wait for an upstream slot before rejecting (default: 5)
     #[serde(default = "default_upstream_pool_wait_timeout")]
     pub upstream_pool_wait_timeout_secs: u64,
+}
+
+impl LimitsConfig {
+    /// Returns a warning when the upstream pool is so small that it effectively
+    /// serializes client connections (a slot is held for a whole connection).
+    pub fn pool_size_warning(&self) -> Option<&'static str> {
+        match self.upstream_pool_size {
+            Some(n) if n < 2 => Some(
+                "limits.upstream_pool_size < 2 allows at most one concurrent client connection; \
+                 other clients are rejected after upstream_pool_wait_timeout_secs",
+            ),
+            _ => None,
+        }
+    }
 }
 
 fn default_connect_timeout() -> u64 {
@@ -129,6 +154,12 @@ pub struct ApiConfig {
     /// If set, endpoints also accept `Authorization: Bearer <token>` header.
     #[serde(default)]
     pub jwt_secret: Option<String>,
+
+    /// Browser origins allowed to call the management API (CORS).
+    /// Empty = `http://localhost:3000` and `http://127.0.0.1:3000` (bundled web UI).
+    /// Changing this requires a restart.
+    #[serde(default)]
+    pub cors_allowed_origins: Vec<String>,
 }
 
 /// Audit event types to log
@@ -256,6 +287,7 @@ impl Default for AppConfig {
             limits: None,
             health_check: None,
             audit: None,
+            logging: None,
         }
     }
 }
@@ -271,6 +303,43 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn limits_with_pool(size: Option<usize>) -> LimitsConfig {
+        LimitsConfig {
+            max_connections: None,
+            connections_per_second: None,
+            connect_timeout_secs: 30,
+            idle_timeout_secs: 300,
+            upstream_pool_size: size,
+            upstream_pool_wait_timeout_secs: 5,
+        }
+    }
+
+    #[test]
+    fn pool_size_warning_only_for_tiny_pools() {
+        assert!(limits_with_pool(Some(0)).pool_size_warning().is_some());
+        assert!(limits_with_pool(Some(1)).pool_size_warning().is_some());
+        assert!(limits_with_pool(None).pool_size_warning().is_none());
+        assert!(limits_with_pool(Some(2)).pool_size_warning().is_none());
+    }
+
+    #[test]
+    fn shipped_proxy_yaml_allows_concurrency() {
+        let cfg: AppConfig = serde_yaml_ng::from_str(include_str!("../proxy.yaml"))
+            .expect("shipped proxy.yaml must parse");
+        let size = cfg.limits.and_then(|l| l.upstream_pool_size);
+        assert!(
+            size.is_none_or(|n| n >= 2),
+            "shipped pool size {size:?} serializes clients"
+        );
+    }
+
+    #[test]
+    fn config_without_new_keys_still_parses() {
+        let cfg: AppConfig = serde_yaml_ng::from_str("rules: []\napi:\n  api_key: k\n").unwrap();
+        assert!(cfg.logging.is_none());
+        assert!(cfg.api.unwrap().cors_allowed_origins.is_empty());
+    }
 
     #[test]
     fn test_config_load_valid_yaml() {
