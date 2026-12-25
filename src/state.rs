@@ -171,6 +171,10 @@ pub struct AppState {
     pub stats: Arc<RwLock<AppStats>>,
     /// Connection history for charts (last 60 data points)
     pub connection_history: Arc<RwLock<VecDeque<ConnectionDataPoint>>>,
+    /// Set at startup when the management API is reachable beyond loopback and was
+    /// started without the unauthenticated-API opt-in. A config reload must then
+    /// never remove authentication.
+    pub api_auth_required: Arc<AtomicBool>,
 }
 
 impl AppState {
@@ -244,6 +248,7 @@ impl AppState {
             audit_logger: Arc::new(audit_logger),
             stats: Arc::new(RwLock::new(AppStats::default())),
             connection_history: Arc::new(RwLock::new(VecDeque::with_capacity(60))),
+            api_auth_required: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -329,6 +334,15 @@ impl AppState {
             .map_err(|e| format!("Failed to load config from {}: {}", path, e))?;
 
         let rules_count = new_config.rules.len();
+
+        if self.api_auth_required.load(Ordering::Relaxed)
+            && !crate::api::auth_configured(new_config.api.as_ref())
+        {
+            return Err(
+                "Refusing to reload: the new config removes api_key/jwt_secret while the management API is reachable beyond loopback. Restart with a loopback bind or --allow-unauthenticated-api to run without authentication."
+                    .to_string(),
+            );
+        }
 
         // Update the config
         {
@@ -503,6 +517,7 @@ mod tests {
             limits: None,
             health_check: None,
             audit: None,
+            logging: None,
         };
         let state = AppState::new_for_test(config, "proxy.yaml".to_string());
 
@@ -528,6 +543,7 @@ mod tests {
             limits: None,
             health_check: None,
             audit: None,
+            logging: None,
         };
         let state = AppState::new_for_test(config, "proxy.yaml".to_string());
 
@@ -553,6 +569,7 @@ mod tests {
             limits: None,
             health_check: None,
             audit: None,
+            logging: None,
         };
         let state = AppState::new_for_test(config, "proxy.yaml".to_string());
 
@@ -576,6 +593,7 @@ mod tests {
             limits: None,
             health_check: None,
             audit: None,
+            logging: None,
         };
         let state = AppState::new_for_test(config, "proxy.yaml".to_string());
 
@@ -604,6 +622,7 @@ mod tests {
             limits: None,
             health_check: None,
             audit: None,
+            logging: None,
         };
         let state = AppState::new_for_test(config, "proxy.yaml".to_string());
 
@@ -629,6 +648,7 @@ mod tests {
             limits: None,
             health_check: None,
             audit: None,
+            logging: None,
         };
         let state = AppState::new_for_test(config, "proxy.yaml".to_string()).with_metrics(handle);
 
@@ -678,6 +698,7 @@ mod tests {
             limits: None,
             health_check: None,
             audit: None,
+            logging: None,
         };
         let state = AppState::new_for_test(config, "proxy.yaml".to_string()).with_metrics(handle);
 

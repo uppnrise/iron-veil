@@ -23,8 +23,8 @@ telemetry:
   service_name: iron-veil
 api: null
 limits:
-  upstream_pool_size: 1
-  upstream_pool_wait_timeout_secs: 2
+  upstream_pool_size: 100
+  upstream_pool_wait_timeout_secs: 5
   connect_timeout_secs: 30
   idle_timeout_secs: 300
 health_check:
