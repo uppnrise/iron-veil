@@ -247,6 +247,78 @@ impl Drop for UpstreamSlotLease {
     }
 }
 
+/// Applied when `limits.max_connections` is unset (or 0): bounds memory and file
+/// descriptors instead of accepting connections without limit.
+const DEFAULT_MAX_CONNECTIONS: usize = 10_000;
+
+/// How long a new client may stay silent before sending its first bytes.
+const CLIENT_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Delay before retrying `accept()` after `failures` consecutive errors: 100 ms doubling up to 1 s.
+/// The listener is never abandoned: resource exhaustion (EMFILE, ENFILE, ENOMEM) is
+/// transient and an attacker must not be able to stop the proxy by causing it.
+fn accept_backoff(failures: u32) -> Duration {
+    let exp = failures.saturating_sub(1).min(4);
+    Duration::from_millis(100u64 << exp).min(Duration::from_secs(1))
+}
+
+/// Errors from `accept()` that concern one aborted connection, not the listener.
+fn is_per_connection_accept_error(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::ConnectionReset
+    )
+}
+
+/// A client may negotiate GSSENC and SSL at most this many times before sending a startup packet.
+const MAX_STARTUP_NEGOTIATIONS: u32 = 3;
+
+fn resolve_max_connections(limits: Option<&crate::config::LimitsConfig>) -> usize {
+    limits
+        .and_then(|l| l.max_connections)
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_MAX_CONNECTIONS)
+}
+
+/// Waits (up to `timeout` overall) until the first 8 bytes of a client connection are
+/// available and peeks at them without consuming. Errors on timeout, so a client sending
+/// 1-7 bytes and going silent cannot linger. Returns `Ok(0)` when the client closes
+/// without sending anything.
+async fn peek_startup(
+    socket: &tokio::net::TcpStream,
+    buf: &mut [u8; 8],
+    timeout: Duration,
+) -> Result<usize> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let n = match tokio::time::timeout(remaining, socket.peek(buf)).await {
+            Ok(result) => result?,
+            Err(_) => {
+                return Err(anyhow::anyhow!(
+                    "client sent no complete startup packet within {:?}; closing connection",
+                    timeout
+                ));
+            }
+        };
+        if n >= buf.len() {
+            return Ok(n);
+        }
+        if n == 0 {
+            // Connect-and-close (e.g. a load balancer health probe): not an error.
+            return Ok(0);
+        }
+        if remaining.is_zero() {
+            return Err(anyhow::anyhow!(
+                "client sent only {n} bytes within {:?}; closing connection",
+                timeout
+            ));
+        }
+        // Peek does not consume, so poll gently instead of spinning.
+        tokio::time::sleep(Duration::from_millis(50).min(remaining)).await;
+    }
+}
+
 fn resolve_timeout_limits(
     limits: Option<&crate::config::LimitsConfig>,
 ) -> (Duration, Duration, Duration) {
@@ -573,11 +645,9 @@ async fn main() -> Result<()> {
     let shutdown_timeout = args.shutdown_timeout;
 
     // Connection limiting
-    let max_connections = config.limits.as_ref().and_then(|l| l.max_connections);
-    let connection_semaphore = max_connections.map(|max| {
-        info!("Connection limit set to {}", max);
-        Arc::new(Semaphore::new(max))
-    });
+    let max_connections = resolve_max_connections(config.limits.as_ref());
+    info!("Connection limit set to {}", max_connections);
+    let connection_semaphore = Some(Arc::new(Semaphore::new(max_connections)));
 
     // Upstream pool guardrails
     let upstream_pool = config
@@ -601,11 +671,45 @@ async fn main() -> Result<()> {
     let mut last_refill = Instant::now();
 
     // Accept connections until shutdown signal
+    let mut consecutive_accept_errors = 0u32;
+    // Created once: a fresh signal listener per iteration would miss a signal that
+    // arrives while the accept-error arm is sleeping.
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
     loop {
         tokio::select! {
             // Wait for new connection
             accept_result = listener.accept() => {
-                let (client_socket, client_addr) = accept_result?;
+                let (client_socket, client_addr) = match accept_result {
+                    Ok(conn) => {
+                        consecutive_accept_errors = 0;
+                        conn
+                    }
+                    Err(e) if is_per_connection_accept_error(&e) => {
+                        // The peer went away before we accepted it; nothing is wrong with the listener.
+                        continue;
+                    }
+                    Err(e) => {
+                        // e.g. EMFILE/ENFILE under load: keep serving instead of exiting.
+                        consecutive_accept_errors = consecutive_accept_errors.saturating_add(1);
+                        let backoff = accept_backoff(consecutive_accept_errors);
+                        // Log the first failure and then roughly once a minute at the cap.
+                        if consecutive_accept_errors == 1 || consecutive_accept_errors.is_multiple_of(60) {
+                            warn!(
+                                "accept() failed ({consecutive_accept_errors} in a row): {e}; retrying in {backoff:?}"
+                            );
+                        }
+                        // Keep listening for the shutdown signal while backing off.
+                        tokio::select! {
+                            _ = tokio::time::sleep(backoff) => {}
+                            _ = &mut shutdown => {
+                                info!("Shutdown signal received, stopping accept loop...");
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                };
 
                 // Rate limiting check
                 if let Some(max_rate) = rate_limit {
@@ -758,7 +862,7 @@ async fn main() -> Result<()> {
             }
 
             // Wait for shutdown signal
-            _ = shutdown_signal() => {
+            _ = &mut shutdown => {
                 info!("Shutdown signal received, stopping accept loop...");
                 break;
             }
@@ -806,30 +910,44 @@ async fn process_postgres_connection(
     tls_acceptor: Option<TlsAcceptor>,
     upstream_pool: Option<UpstreamSlotManager>,
 ) -> Result<()> {
-    let mut buffer = [0u8; 8];
-    let n = client_socket.peek(&mut buffer).await?;
-    if n >= 8 {
-        let len = u32::from_be_bytes(
-            buffer[0..4]
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("Invalid startup message length"))?,
-        );
-        let code = u32::from_be_bytes(
-            buffer[4..8]
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("Invalid startup message code"))?,
-        );
+    let mut negotiations = 0u32;
+    loop {
+        let mut buffer = [0u8; 8];
+        if peek_startup(&client_socket, &mut buffer, CLIENT_STARTUP_TIMEOUT).await? == 0 {
+            return Ok(()); // closed without sending anything
+        }
+        let len = u32::from_be_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]);
+        let code = u32::from_be_bytes([buffer[4], buffer[5], buffer[6], buffer[7]]);
+
+        if len == 8 && (code == 80877104 || code == 80877103) {
+            negotiations += 1;
+            if negotiations > MAX_STARTUP_NEGOTIATIONS {
+                return Err(anyhow::anyhow!("too many encryption negotiation requests"));
+            }
+        }
+
+        if len == 8 && code == 80877104 {
+            // GSSENCRequest (libpq tries GSS before SSL): deny and read the next packet.
+            let mut consumed = [0u8; 8];
+            client_socket.read_exact(&mut consumed).await?;
+            info!("Received GSSENCRequest, denying...");
+            client_socket.write_all(b"N").await?;
+            continue;
+        }
 
         if len == 8 && code == 80877103 {
             // It is an SSLRequest
-            let mut trash = [0u8; 8];
-            client_socket.read_exact(&mut trash).await?;
+            let mut consumed = [0u8; 8];
+            client_socket.read_exact(&mut consumed).await?;
 
             if let Some(acceptor) = tls_acceptor {
                 info!("Received SSLRequest, accepting...");
                 client_socket.write_all(b"S").await?;
 
-                let tls_stream = acceptor.accept(client_socket).await?;
+                let tls_stream =
+                    tokio::time::timeout(CLIENT_STARTUP_TIMEOUT, acceptor.accept(client_socket))
+                        .await
+                        .map_err(|_| anyhow::anyhow!("TLS handshake timed out"))??;
                 return handle_postgres_protocol(
                     tls_stream,
                     upstream_host,
@@ -841,8 +959,12 @@ async fn process_postgres_connection(
             } else {
                 info!("Received SSLRequest, denying (TLS not configured)...");
                 client_socket.write_all(b"N").await?;
+                // The client now sends its startup packet (or another negotiation):
+                // wait for it under the same timeout instead of handing over an idle socket.
+                continue;
             }
         }
+        break;
     }
 
     handle_postgres_protocol(
@@ -1009,6 +1131,10 @@ where
                             PgMessage::SSLRequest => {
                                 info!("Received SSLRequest, denying...");
                                 // Deny SSL, force cleartext
+                                client_framed.get_mut().write_all(b"N").await?;
+                            }
+                            PgMessage::GssEncRequest => {
+                                info!("Received GSSENCRequest, denying...");
                                 client_framed.get_mut().write_all(b"N").await?;
                             }
                             PgMessage::Query(ref q) => {
@@ -1385,11 +1511,13 @@ fn load_keys(path: &str) -> Result<PrivateKeyDer<'static>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        UpstreamPoolAcquireError, UpstreamSlotManager, build_mysql_err_packet,
-        build_postgres_fatal_error_packet, load_certs, load_keys, resolve_timeout_limits,
+        DEFAULT_MAX_CONNECTIONS, UpstreamPoolAcquireError, UpstreamSlotManager, accept_backoff,
+        build_mysql_err_packet, build_postgres_fatal_error_packet, is_per_connection_accept_error,
+        load_certs, load_keys, peek_startup, resolve_max_connections, resolve_timeout_limits,
     };
     use crate::config::LimitsConfig;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
+    use tokio::io::AsyncWriteExt;
 
     /// Writes a freshly generated self-signed cert and key to a temp dir, so the
     /// tests don't depend on the git-ignored `certs/` directory.
@@ -1520,5 +1648,140 @@ mod tests {
 
         let result = manager.acquire(Duration::from_millis(20)).await;
         assert!(matches!(result, Err(UpstreamPoolAcquireError::Timeout)));
+    }
+
+    #[tokio::test]
+    async fn peek_startup_times_out_on_silent_client() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _silent_client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (server_side, _) = listener.accept().await.unwrap();
+
+        let mut buf = [0u8; 8];
+        let started = Instant::now();
+        let result = peek_startup(&server_side, &mut buf, Duration::from_millis(50)).await;
+        assert!(result.is_err(), "silent client must time out");
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn peek_startup_returns_available_bytes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (server_side, _) = listener.accept().await.unwrap();
+        client
+            .write_all(&[0, 0, 0, 8, 4, 210, 22, 47])
+            .await
+            .unwrap();
+
+        let mut buf = [0u8; 8];
+        let n = peek_startup(&server_side, &mut buf, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(n, 8);
+        assert_eq!(buf, [0, 0, 0, 8, 4, 210, 22, 47]);
+    }
+
+    #[tokio::test]
+    async fn peek_startup_times_out_on_partial_packet() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (server_side, _) = listener.accept().await.unwrap();
+        client.write_all(&[0, 0, 0]).await.unwrap(); // 3 of 8 bytes, then silence
+
+        let mut buf = [0u8; 8];
+        assert!(
+            peek_startup(&server_side, &mut buf, Duration::from_millis(100))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn peek_startup_waits_for_split_packet() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (server_side, _) = listener.accept().await.unwrap();
+        client.write_all(&[0, 0, 0, 8]).await.unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            client.write_all(&[4, 210, 22, 47]).await.unwrap();
+            client
+        });
+
+        let mut buf = [0u8; 8];
+        let n = peek_startup(&server_side, &mut buf, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(n, 8);
+        assert_eq!(buf, [0, 0, 0, 8, 4, 210, 22, 47]);
+    }
+
+    #[tokio::test]
+    async fn peek_startup_reports_eof_when_client_closes_without_data() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (server_side, _) = listener.accept().await.unwrap();
+        drop(client);
+
+        let mut buf = [0u8; 8];
+        let n = peek_startup(&server_side, &mut buf, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(n, 0, "connect-and-close is a quiet EOF, not an error");
+    }
+
+    #[test]
+    fn per_connection_accept_errors_are_not_listener_failures() {
+        use std::io::{Error, ErrorKind};
+        assert!(is_per_connection_accept_error(&Error::from(
+            ErrorKind::ConnectionAborted
+        )));
+        assert!(is_per_connection_accept_error(&Error::from(
+            ErrorKind::ConnectionReset
+        )));
+        assert!(!is_per_connection_accept_error(&Error::from_raw_os_error(
+            24
+        ))); // EMFILE
+        assert!(!is_per_connection_accept_error(&Error::from(
+            ErrorKind::OutOfMemory
+        )));
+    }
+
+    #[test]
+    fn accept_backoff_grows_and_is_capped() {
+        assert_eq!(accept_backoff(1), Duration::from_millis(100));
+        assert_eq!(accept_backoff(2), Duration::from_millis(200));
+        assert_eq!(accept_backoff(4), Duration::from_millis(800));
+        assert_eq!(accept_backoff(5), Duration::from_secs(1));
+        assert_eq!(accept_backoff(u32::MAX), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn resolve_max_connections_defaults_and_overrides() {
+        assert_eq!(resolve_max_connections(None), DEFAULT_MAX_CONNECTIONS);
+        let mut limits = crate::config::LimitsConfig {
+            max_connections: None,
+            connections_per_second: None,
+            connect_timeout_secs: 30,
+            idle_timeout_secs: 300,
+            upstream_pool_size: None,
+            upstream_pool_wait_timeout_secs: 5,
+        };
+        assert_eq!(
+            resolve_max_connections(Some(&limits)),
+            DEFAULT_MAX_CONNECTIONS
+        );
+        limits.max_connections = Some(25);
+        assert_eq!(resolve_max_connections(Some(&limits)), 25);
+        limits.max_connections = Some(0); // 0 must not mean "unlimited" or "reject everything"
+        assert_eq!(
+            resolve_max_connections(Some(&limits)),
+            DEFAULT_MAX_CONNECTIONS
+        );
     }
 }
