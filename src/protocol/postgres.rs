@@ -11,6 +11,13 @@ pub enum PgMessage {
     Query(QueryMessage),
     Parse(ParseMessage),
     SSLRequest,
+    /// Sent on a separate connection to cancel a running query (code 80877102).
+    CancelRequest {
+        process_id: u32,
+        secret_key: u32,
+    },
+    /// GSSAPI encryption request (code 80877104); we answer `N`.
+    GssEncRequest,
 }
 
 #[derive(Debug, Clone)]
@@ -62,15 +69,31 @@ pub struct PostgresCodec {
     // State to track if we are expecting a startup message (first message)
     // or regular messages.
     is_startup: bool,
+    // True when decoding messages sent by the server (upstream); false for client messages.
+    // Several message types share a tag byte across directions (e.g. 'D').
+    from_server: bool,
 }
+
+/// PostgreSQL itself limits startup packets to 10,000 bytes.
+const MAX_STARTUP_LEN: usize = 10_000;
+/// Protocol-level maximum message size (1 GiB).
+const MAX_MESSAGE_LEN: usize = 1 << 30;
+/// Never reserve more than this up front for a frame whose body has not arrived yet.
+const MAX_PREALLOC: usize = 64 * 1024;
 
 impl PostgresCodec {
     pub fn new() -> Self {
-        Self { is_startup: true }
+        Self {
+            is_startup: true,
+            from_server: false,
+        }
     }
 
     pub fn new_upstream() -> Self {
-        Self { is_startup: false }
+        Self {
+            is_startup: false,
+            from_server: true,
+        }
     }
 }
 
@@ -92,6 +115,14 @@ impl Decoder for PostgresCodec {
             // Startup packet: [Length (4 bytes)] [Protocol Version (4 bytes)] [Params...]
             // OR SSLRequest: [Length (4 bytes)] [1234 in high 16 bits] [5679 in low 16 bits]
 
+            if !(8..=MAX_STARTUP_LEN).contains(&length) {
+                return Err(anyhow::anyhow!(
+                    "Invalid startup packet length {} (expected 8..={})",
+                    length,
+                    MAX_STARTUP_LEN
+                ));
+            }
+
             if src.len() < length {
                 src.reserve(length - src.len());
                 return Ok(None);
@@ -103,10 +134,33 @@ impl Decoder for PostgresCodec {
             let protocol_version = data.get_u32();
 
             if protocol_version == 80877103 {
+                if length != 8 {
+                    return Err(anyhow::anyhow!("Invalid SSLRequest length {}", length));
+                }
                 // SSL Request (1234.5679)
                 // Do NOT set is_startup = false, because the next message will be the actual StartupMessage
                 // (or another SSLRequest if we denied it and they try again, though unlikely)
                 return Ok(Some(PgMessage::SSLRequest));
+            }
+
+            if protocol_version == 80877104 {
+                // GSSENCRequest: stay in startup mode, the client falls back after our `N`.
+                if length != 8 {
+                    return Err(anyhow::anyhow!("Invalid GSSENCRequest length {}", length));
+                }
+                return Ok(Some(PgMessage::GssEncRequest));
+            }
+
+            if protocol_version == 80877102 {
+                if length != 16 {
+                    return Err(anyhow::anyhow!("Invalid CancelRequest length {}", length));
+                }
+                let process_id = data.get_u32();
+                let secret_key = data.get_u32();
+                return Ok(Some(PgMessage::CancelRequest {
+                    process_id,
+                    secret_key,
+                }));
             }
 
             // Parse Startup Message
@@ -144,11 +198,21 @@ impl Decoder for PostgresCodec {
             length_bytes.copy_from_slice(&src[1..5]);
             let length = u32::from_be_bytes(length_bytes) as usize;
 
+            // The length field counts itself, so anything below 4 is malformed.
+            if !(4..=MAX_MESSAGE_LEN).contains(&length) {
+                return Err(anyhow::anyhow!(
+                    "Invalid message length {} for type {:?}",
+                    length,
+                    message_type as char
+                ));
+            }
+
             // Total frame size = 1 (type) + length
             let frame_len = 1 + length;
 
             if src.len() < frame_len {
-                src.reserve(frame_len - src.len());
+                // Do not trust the peer: reserve in bounded steps as the body arrives.
+                src.reserve((frame_len - src.len()).min(MAX_PREALLOC));
                 return Ok(None);
             }
 
@@ -156,12 +220,16 @@ impl Decoder for PostgresCodec {
             data.advance(5); // Skip Type (1) + Length (4)
 
             match message_type {
-                b'T' => {
+                b'T' if self.from_server => {
                     // RowDescription
+                    need(&data, 2, "RowDescription field count")?;
                     let num_fields = data.get_u16();
-                    let mut fields = Vec::with_capacity(num_fields as usize);
+                    // Each field needs at least 19 bytes: do not size memory from an untrusted count.
+                    let mut fields =
+                        Vec::with_capacity((num_fields as usize).min(data.remaining() / 19));
                     for _ in 0..num_fields {
                         let name = read_cstring_bytes(&mut data)?;
+                        need(&data, 18, "RowDescription field")?;
                         let table_oid = data.get_u32();
                         let column_index = data.get_u16();
                         let type_oid = data.get_u32();
@@ -181,13 +249,14 @@ impl Decoder for PostgresCodec {
                     }
                     Ok(Some(PgMessage::RowDescription(RowDescription { fields })))
                 }
-                b'D' => {
+                b'D' if self.from_server => {
                     // DataRow
                     if data.remaining() < 2 {
                         return Err(anyhow::anyhow!("Malformed DataRow: missing column count"));
                     }
                     let num_cols = data.get_u16();
-                    let mut values = Vec::with_capacity(num_cols as usize);
+                    let mut values =
+                        Vec::with_capacity((num_cols as usize).min(data.remaining() / 4));
                     for col_idx in 0..num_cols {
                         if data.remaining() < 4 {
                             return Err(anyhow::anyhow!(
@@ -223,14 +292,16 @@ impl Decoder for PostgresCodec {
                     }
                     Ok(Some(PgMessage::DataRow(DataRow { values })))
                 }
-                b'Q' => {
+                b'Q' if !self.from_server => {
                     let query = read_cstring_bytes(&mut data)?;
                     Ok(Some(PgMessage::Query(QueryMessage { query })))
                 }
-                b'P' => {
+                b'P' if !self.from_server => {
                     let statement = read_cstring_bytes(&mut data)?;
                     let query = read_cstring_bytes(&mut data)?;
+                    need(&data, 2, "Parse parameter count")?;
                     let num_params = data.get_u16();
+                    need(&data, num_params as usize * 4, "Parse parameter types")?;
                     let mut param_types = Vec::with_capacity(num_params as usize);
                     for _ in 0..num_params {
                         param_types.push(data.get_u32());
@@ -278,6 +349,19 @@ impl Encoder<PgMessage> for PostgresCodec {
             PgMessage::SSLRequest => {
                 dst.put_u32(8);
                 dst.put_u32(80877103);
+            }
+            PgMessage::GssEncRequest => {
+                dst.put_u32(8);
+                dst.put_u32(80877104);
+            }
+            PgMessage::CancelRequest {
+                process_id,
+                secret_key,
+            } => {
+                dst.put_u32(16);
+                dst.put_u32(80877102);
+                dst.put_u32(process_id);
+                dst.put_u32(secret_key);
             }
             PgMessage::RowDescription(msg) => {
                 dst.put_u8(b'T');
@@ -363,6 +447,19 @@ impl Encoder<PgMessage> for PostgresCodec {
     }
 }
 
+/// Fails (instead of letting `bytes` panic) when fewer than `n` bytes remain.
+fn need(buf: &BytesMut, n: usize, what: &str) -> Result<()> {
+    if buf.remaining() < n {
+        return Err(anyhow::anyhow!(
+            "Malformed message: {} needs {} bytes, {} remain",
+            what,
+            n,
+            buf.remaining()
+        ));
+    }
+    Ok(())
+}
+
 /// Read a null-terminated C-string from the buffer, returning a zero-copy Bytes slice.
 fn read_cstring_bytes(buf: &mut BytesMut) -> Result<Bytes> {
     let pos = buf
@@ -442,6 +539,7 @@ mod tests {
     fn test_decode_row_description() {
         let mut codec = PostgresCodec::new();
         codec.is_startup = false;
+        codec.from_server = true; // these messages are sent by the server
         let mut buf = BytesMut::new();
 
         // 'T' (RowDescription)
@@ -479,6 +577,7 @@ mod tests {
     fn test_decode_data_row() {
         let mut codec = PostgresCodec::new();
         codec.is_startup = false;
+        codec.from_server = true; // these messages are sent by the server
         let mut buf = BytesMut::new();
 
         // 'D' (DataRow)
@@ -580,6 +679,7 @@ mod tests {
     fn test_decode_data_row_with_null() {
         let mut codec = PostgresCodec::new();
         codec.is_startup = false;
+        codec.from_server = true; // these messages are sent by the server
         let mut buf = BytesMut::new();
 
         // DataRow with 2 cols: NULL and "data"
@@ -635,6 +735,7 @@ mod tests {
         // The decoded field name should share the same underlying buffer as the input.
         let mut codec = PostgresCodec::new();
         codec.is_startup = false;
+        codec.from_server = true; // these messages are sent by the server
         let mut buf = BytesMut::new();
 
         let field_name = b"customer_email";
@@ -672,6 +773,7 @@ mod tests {
         // DataRow values are already BytesMut/Bytes - this test verifies they remain zero-copy
         let mut codec = PostgresCodec::new();
         codec.is_startup = false;
+        codec.from_server = true; // these messages are sent by the server
         let mut buf = BytesMut::new();
 
         let data = b"sensitive_value_12345";
@@ -701,6 +803,7 @@ mod tests {
     fn test_decode_data_row_rejects_negative_non_null_length_without_panicking() {
         let mut codec = PostgresCodec::new();
         codec.is_startup = false;
+        codec.from_server = true; // these messages are sent by the server
         let mut buf = BytesMut::new();
 
         // DataRow with one column and invalid negative length (only -1 is valid NULL marker)
@@ -725,6 +828,7 @@ mod tests {
     fn test_decode_data_row_rejects_declared_length_larger_than_payload() {
         let mut codec = PostgresCodec::new();
         codec.is_startup = false;
+        codec.from_server = true; // these messages are sent by the server
         let mut buf = BytesMut::new();
 
         // Declares 10-byte field but provides only 3 bytes.
@@ -745,5 +849,246 @@ mod tests {
             result.unwrap().is_err(),
             "decoder should return an error when column length exceeds remaining payload"
         );
+    }
+
+    fn client_regular() -> PostgresCodec {
+        PostgresCodec {
+            is_startup: false,
+            from_server: false,
+        }
+    }
+
+    #[test]
+    fn client_describe_is_regular_message() {
+        let mut codec = client_regular();
+        let mut buf = BytesMut::from(&[b'D', 0, 0, 0, 6, b'S', 0][..]);
+        match codec.decode(&mut buf).unwrap().unwrap() {
+            PgMessage::Regular(r) => {
+                assert_eq!(r.message_type, b'D');
+                assert_eq!(&r.payload[..], &[b'S', 0]);
+            }
+            other => panic!("expected Regular, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn server_data_row_still_decodes() {
+        let mut codec = PostgresCodec::new_upstream();
+        // DataRow with one column "ab"
+        let mut buf = BytesMut::from(&[b'D', 0, 0, 0, 12, 0, 1, 0, 0, 0, 2, b'a', b'b'][..]);
+        match codec.decode(&mut buf).unwrap().unwrap() {
+            PgMessage::DataRow(row) => assert_eq!(row.values[0].as_deref(), Some(&b"ab"[..])),
+            other => panic!("expected DataRow, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn truncated_row_description_errors() {
+        let mut codec = PostgresCodec::new_upstream();
+        let mut buf = BytesMut::from(&[b'T', 0, 0, 0, 6, 0, 1][..]);
+        assert!(codec.decode(&mut buf).is_err());
+    }
+
+    #[test]
+    fn truncated_data_row_errors() {
+        let mut codec = PostgresCodec::new_upstream();
+        let mut buf = BytesMut::from(&[b'D', 0, 0, 0, 5, 0][..]);
+        assert!(codec.decode(&mut buf).is_err());
+        let mut codec = PostgresCodec::new_upstream();
+        let mut buf = BytesMut::from(&[b'D', 0, 0, 0, 6, 0, 9][..]);
+        assert!(codec.decode(&mut buf).is_err());
+    }
+
+    #[test]
+    fn truncated_parse_errors() {
+        let mut codec = client_regular();
+        // statement "" + query "" then missing param count
+        let mut buf = BytesMut::from(&[b'P', 0, 0, 0, 6, 0, 0][..]);
+        assert!(codec.decode(&mut buf).is_err());
+        // param count says 2 but no types follow
+        let mut codec = client_regular();
+        let mut buf = BytesMut::from(&[b'P', 0, 0, 0, 8, 0, 0, 0, 2][..]);
+        assert!(codec.decode(&mut buf).is_err());
+    }
+
+    #[test]
+    fn regular_length_below_four_errors() {
+        for len in [0u8, 3] {
+            let mut codec = client_regular();
+            let mut buf = BytesMut::from(&[b'Q', 0, 0, 0, len, 0, 0, 0][..]);
+            assert!(codec.decode(&mut buf).is_err(), "length {len}");
+        }
+    }
+
+    #[test]
+    fn oversized_frame_is_rejected_without_preallocating() {
+        let mut codec = client_regular();
+        let mut buf = BytesMut::from(&[b'Q', 0xFF, 0xFF, 0xFF, 0xFF][..]);
+        assert!(codec.decode(&mut buf).is_err());
+
+        // A large but legal frame header must not reserve the whole frame up front.
+        let mut codec = client_regular();
+        let len: u32 = 500 * 1024 * 1024;
+        let mut buf = BytesMut::new();
+        buf.put_u8(b'Q');
+        buf.put_u32(len);
+        assert!(codec.decode(&mut buf).unwrap().is_none());
+        assert!(
+            buf.capacity() <= MAX_PREALLOC + 64,
+            "capacity {}",
+            buf.capacity()
+        );
+    }
+
+    #[test]
+    fn startup_length_bounds() {
+        for len in [0u32, 7, 10_001, u32::MAX] {
+            let mut codec = PostgresCodec::new();
+            let mut buf = BytesMut::new();
+            buf.put_u32(len);
+            buf.put_u32(196608);
+            assert!(codec.decode(&mut buf).is_err(), "length {len}");
+        }
+    }
+
+    #[test]
+    fn cancel_request_round_trip() {
+        let mut codec = PostgresCodec::new();
+        let mut buf = BytesMut::new();
+        buf.put_u32(16);
+        buf.put_u32(80877102);
+        buf.put_u32(4242);
+        buf.put_u32(0xDEADBEEF);
+        match codec.decode(&mut buf).unwrap().unwrap() {
+            PgMessage::CancelRequest {
+                process_id,
+                secret_key,
+            } => {
+                assert_eq!(process_id, 4242);
+                assert_eq!(secret_key, 0xDEADBEEF);
+                let mut out = BytesMut::new();
+                PostgresCodec::new_upstream()
+                    .encode(
+                        PgMessage::CancelRequest {
+                            process_id,
+                            secret_key,
+                        },
+                        &mut out,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    &out[..],
+                    &[
+                        0, 0, 0, 16, 4, 210, 22, 46, 0, 0, 0x10, 0x92, 0xDE, 0xAD, 0xBE, 0xEF
+                    ]
+                );
+            }
+            other => panic!("expected CancelRequest, got {other:?}"),
+        }
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn cancel_request_with_wrong_length_errors() {
+        for len in [8u32, 12, 20] {
+            let mut codec = PostgresCodec::new();
+            let mut buf = BytesMut::new();
+            buf.put_u32(len);
+            buf.put_u32(80877102);
+            buf.put_bytes(0, (len as usize).saturating_sub(8));
+            assert!(codec.decode(&mut buf).is_err(), "length {len}");
+        }
+    }
+
+    #[test]
+    fn gssenc_request_stays_in_startup_mode() {
+        let mut codec = PostgresCodec::new();
+        let mut buf = BytesMut::new();
+        buf.put_u32(8);
+        buf.put_u32(80877104);
+        assert!(matches!(
+            codec.decode(&mut buf).unwrap().unwrap(),
+            PgMessage::GssEncRequest
+        ));
+        // Next packet is still parsed as a startup packet.
+        buf.put_u32(8);
+        buf.put_u32(80877103);
+        assert!(matches!(
+            codec.decode(&mut buf).unwrap().unwrap(),
+            PgMessage::SSLRequest
+        ));
+    }
+
+    #[test]
+    fn gssenc_request_round_trip_encoding() {
+        let mut out = BytesMut::new();
+        PostgresCodec::new()
+            .encode(PgMessage::GssEncRequest, &mut out)
+            .unwrap();
+        assert_eq!(&out[..], &[0, 0, 0, 8, 4, 210, 22, 48]);
+    }
+
+    #[test]
+    fn row_description_with_short_field_after_valid_name_errors() {
+        let mut codec = PostgresCodec::new_upstream();
+        // 1 field, name "a\0", then only 5 of the 18 fixed bytes
+        let mut buf = BytesMut::new();
+        buf.put_u8(b'T');
+        buf.put_u32(4 + 2 + 2 + 5);
+        buf.put_u16(1);
+        buf.put_slice(b"a\0");
+        buf.put_bytes(0, 5);
+        let err = codec.decode(&mut buf).unwrap_err().to_string();
+        assert!(err.contains("RowDescription field"), "{err}");
+    }
+
+    #[test]
+    fn huge_declared_counts_error_cleanly() {
+        let mut codec = PostgresCodec::new_upstream();
+        let mut buf = BytesMut::from(&[b'D', 0, 0, 0, 6, 0xFF, 0xFF, 0, 0][..]);
+        assert!(codec.decode(&mut buf).is_err());
+        let mut codec = PostgresCodec::new_upstream();
+        let mut buf = BytesMut::from(&[b'T', 0, 0, 0, 6, 0xFF, 0xFF][..]);
+        assert!(codec.decode(&mut buf).is_err());
+    }
+
+    #[test]
+    fn tags_are_only_typed_in_their_own_direction() {
+        // Client codec: 'T' and 'D' stay opaque.
+        let mut client = client_regular();
+        let mut buf = BytesMut::from(&[b'T', 0, 0, 0, 4][..]);
+        assert!(matches!(
+            client.decode(&mut buf).unwrap().unwrap(),
+            PgMessage::Regular(r) if r.message_type == b'T'
+        ));
+        // Server codec: 'Q' and 'P' stay opaque.
+        let mut server = PostgresCodec::new_upstream();
+        let mut buf = BytesMut::from(&[b'Q', 0, 0, 0, 5, 0][..]);
+        assert!(matches!(
+            server.decode(&mut buf).unwrap().unwrap(),
+            PgMessage::Regular(r) if r.message_type == b'Q'
+        ));
+    }
+
+    #[test]
+    fn startup_of_maximum_size_is_accepted_and_ssl_request_length_is_checked() {
+        let mut codec = PostgresCodec::new();
+        let mut buf = BytesMut::new();
+        buf.put_u32(10_000);
+        buf.put_u32(196608);
+        buf.put_slice(b"user\0");
+        buf.put_slice(b"u\0");
+        buf.put_bytes(0, 10_000 - 8 - 7); // padding: trailing NULs terminate the parameter list
+        assert!(matches!(
+            codec.decode(&mut buf).unwrap().unwrap(),
+            PgMessage::Startup(_)
+        ));
+
+        let mut codec = PostgresCodec::new();
+        let mut buf = BytesMut::new();
+        buf.put_u32(12);
+        buf.put_u32(80877103);
+        buf.put_u32(0);
+        assert!(codec.decode(&mut buf).is_err());
     }
 }
