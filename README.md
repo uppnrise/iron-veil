@@ -243,7 +243,7 @@ The management API runs on port 3001 and binds to `127.0.0.1` by default.
 ```json
 {
   "status": "ok",
-  "version": "0.1.4",
+  "version": "0.1.6",
   "upstream": {
     "host": "localhost",
     "port": 5432,
