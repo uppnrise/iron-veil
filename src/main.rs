@@ -13,6 +13,7 @@ mod db_scanner;
 mod interceptor;
 mod metrics;
 mod protocol;
+mod redact;
 mod scanner;
 mod state;
 mod telemetry;
@@ -65,6 +66,14 @@ struct Args {
     /// Path to configuration file
     #[arg(long, default_value = "proxy.yaml")]
     config: String,
+
+    /// Address the management API binds to (default: loopback only)
+    #[arg(long, default_value = "127.0.0.1")]
+    api_bind: std::net::IpAddr,
+
+    /// Allow binding the API beyond loopback without api_key/jwt_secret (development only)
+    #[arg(long, default_value_t = false)]
+    allow_unauthenticated_api: bool,
 
     /// Management API port
     #[arg(long, default_value_t = 3001)]
@@ -455,7 +464,8 @@ async fn main() -> Result<()> {
             info!("TLS enabled. Loading certs from {}", tls_config.cert_path);
             let certs = load_certs(&tls_config.cert_path)?;
             let key = load_keys(&tls_config.key_path)?;
-            let config = ServerConfig::builder()
+            let config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
+                .with_safe_default_protocol_versions()?
                 .with_no_client_auth()
                 .with_single_cert(certs, key)?;
             Some(TlsAcceptor::from(Arc::new(config)))
@@ -484,9 +494,32 @@ async fn main() -> Result<()> {
 
     // Start Management API in a separate task
     let api_port = args.api_port;
+    let api_bind = args.api_bind;
     let api_state = state.clone();
+    let api_cors = {
+        let cfg = state.config.read().await;
+        let has_auth = api::auth_configured(cfg.api.as_ref());
+        if let Err(msg) = api::validate_api_bind(api_bind, has_auth, args.allow_unauthenticated_api)
+        {
+            anyhow::bail!(msg);
+        }
+        if !has_auth {
+            warn!(
+                "Management API has no api_key/jwt_secret configured: anyone who can reach {}:{} can change masking rules and read logs",
+                api_bind, api_port
+            );
+        }
+        if let Some(w) = cfg.limits.as_ref().and_then(|l| l.pool_size_warning()) {
+            warn!("{w}");
+        }
+        state.api_auth_required.store(
+            !api_bind.is_loopback() && !args.allow_unauthenticated_api,
+            Ordering::Relaxed,
+        );
+        api::cors_layer_from_config(&cfg).map_err(|e| anyhow::anyhow!(e))?
+    };
     tokio::spawn(async move {
-        if let Err(e) = api::start_api_server(api_port, api_state).await {
+        if let Err(e) = api::start_api_server(api_bind, api_port, api_state, api_cors).await {
             tracing::error!("API server error: {}", e);
         }
     });
@@ -826,9 +859,12 @@ async fn process_postgres_connection(
 pub fn create_upstream_tls_config() -> ClientConfig {
     // Initialize the platform-specific verifier
     let provider = Arc::new(default_provider());
-    let verifier = Arc::new(Verifier::new(provider).expect("Failed to create platform verifier"));
+    let verifier =
+        Arc::new(Verifier::new(provider.clone()).expect("Failed to create platform verifier"));
 
-    ClientConfig::builder()
+    ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("default TLS protocol versions are supported by the default provider")
         // .dangerous() is required because we are overriding the default
         // WebPki verifier with a custom one (the platform verifier).
         .dangerous()
@@ -977,13 +1013,20 @@ where
                             }
                             PgMessage::Query(ref q) => {
                                 let query_str = String::from_utf8_lossy(&q.query).to_string();
+                                let log_full_sql = state
+                                    .config
+                                    .read()
+                                    .await
+                                    .logging
+                                    .as_ref()
+                                    .is_some_and(|l| l.include_original);
                                 let id = format!("{:x}", rand::random::<u128>());
                                 state.add_log(LogEntry {
                                     id,
                                     timestamp: Utc::now(),
                                     connection_id,
                                     event_type: "Query".to_string(),
-                                    content: query_str.clone(),
+                                    content: crate::redact::redact_sql(&query_str, crate::redact::SqlDialect::Postgres, log_full_sql),
                                     details: None,
                                 }).await;
 
@@ -999,13 +1042,20 @@ where
                             }
                             PgMessage::Parse(ref p) => {
                                 let query_str = String::from_utf8_lossy(&p.query).to_string();
+                                let log_full_sql = state
+                                    .config
+                                    .read()
+                                    .await
+                                    .logging
+                                    .as_ref()
+                                    .is_some_and(|l| l.include_original);
                                 let id = format!("{:x}", rand::random::<u128>());
                                 state.add_log(LogEntry {
                                     id,
                                     timestamp: Utc::now(),
                                     connection_id,
                                     event_type: "Parse".to_string(),
-                                    content: query_str.clone(),
+                                    content: crate::redact::redact_sql(&query_str, crate::redact::SqlDialect::Postgres, log_full_sql),
                                     details: None,
                                 }).await;
 
@@ -1254,13 +1304,20 @@ where
                     Some(Ok(msg)) => {
                         if let MySqlMessage::Query(q) = &msg {
                             let query_str = String::from_utf8_lossy(&q.query).to_string();
+                            let log_full_sql = state
+                                .config
+                                .read()
+                                .await
+                                .logging
+                                .as_ref()
+                                .is_some_and(|l| l.include_original);
                             let id = format!("{:x}", rand::random::<u128>());
                             state.add_log(LogEntry {
                                 id,
                                 timestamp: Utc::now(),
                                 connection_id,
                                 event_type: "MySqlQuery".to_string(),
-                                content: query_str.clone(),
+                                content: crate::redact::redact_sql(&query_str, crate::redact::SqlDialect::MySql, log_full_sql),
                                 details: None,
                             }).await;
 

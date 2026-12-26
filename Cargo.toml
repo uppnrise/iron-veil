@@ -2,9 +2,10 @@
 name = "iron-veil"
 version = "0.1.4"
 edition = "2024"
+rust-version = "1.88"
 
 [dependencies]
-tokio = { version = "1.53", features = ["full"] }
+tokio = { version = "1.55", features = ["full"] }
 clap = { version = "4.6", features = ["derive"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -25,7 +26,7 @@ axum = "0.8.9"
 tower-http = { version = "0.7.1", features = ["cors", "trace"] }
 chrono = { version = "0.4.45", features = ["serde"] }
 tokio-rustls = "0.26.5"
-rustls = "0.23.43"
+rustls = "0.23.49"
 rustls-platform-verifier = "0.7.0"
 
 # PostgreSQL client for database scanning
@@ -39,6 +40,9 @@ tracing-opentelemetry = "0.34"
 
 # JWT Authentication
 jsonwebtoken = { version = "11", features = ["rust_crypto"] }
+
+# Constant-time comparison for API keys
+subtle = "2.6"
 
 # UUID for audit log entry IDs
 uuid = { version = "1.26", features = ["v4"] }
@@ -54,3 +58,4 @@ notify = "8"
 rcgen = "0.14.10"
 reqwest = { version = "0.13", features = ["json"] }
 tempfile = "3"
+tower = { version = "0.5", features = ["util"] }

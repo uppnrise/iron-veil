@@ -1,6 +1,7 @@
 use crate::metrics;
 use crate::protocol::mysql::{ColumnDefinition, ResultRow};
 use crate::protocol::postgres::{DataRow, RowDescription};
+use crate::redact::original_preview;
 use crate::scanner::{PiiScanner, PiiType};
 use anyhow::Result;
 use fake::Fake;
@@ -243,23 +244,20 @@ impl PacketInterceptor for Anonymizer {
     #[instrument(skip(self, msg), fields(num_values = msg.values.len(), connection_id = self.connection_id))]
     async fn on_data_row(&mut self, mut msg: DataRow) -> Result<DataRow> {
         // Check if masking is globally enabled
-        {
+        let include_original = {
             let config = self.state.config.read().await;
             if !config.masking_enabled {
                 return Ok(msg);
             }
-        }
+            config.logging.as_ref().is_some_and(|l| l.include_original)
+        };
 
         let mut changes_log = Vec::new();
         let mut changed_any = false;
 
         for (i, val_opt) in msg.values.iter_mut().enumerate() {
             if let Some(val) = val_opt {
-                let original_val_preview = if val.len() > 50 {
-                    format!("{}...", String::from_utf8_lossy(&val[..50]))
-                } else {
-                    String::from_utf8_lossy(val).to_string()
-                };
+                let original_val_preview = original_preview(val, include_original);
 
                 // 1. Check for explicit rule
                 let explicit_strategy = self
@@ -347,7 +345,7 @@ impl PacketInterceptor for Anonymizer {
                                             "column_idx": i,
                                             "strategy": "array (heuristic)",
                                             "original": original_val_preview,
-                                            "masked": masked_array
+                                            "masked": "(array masked)"
                                         }));
                                         continue;
                                     }
@@ -475,23 +473,20 @@ impl MySqlPacketInterceptor for MySqlAnonymizer {
     #[instrument(skip(self, row), fields(num_values = row.values.len(), connection_id = self.connection_id))]
     async fn on_result_row(&mut self, mut row: ResultRow) -> Result<ResultRow> {
         // Check if masking is globally enabled
-        {
+        let include_original = {
             let config = self.state.config.read().await;
             if !config.masking_enabled {
                 return Ok(row);
             }
-        }
+            config.logging.as_ref().is_some_and(|l| l.include_original)
+        };
 
         let mut changes_log = Vec::new();
         let mut changed_any = false;
 
         for (i, val_opt) in row.values.iter_mut().enumerate() {
             if let Some(val) = val_opt {
-                let original_val_preview = if val.len() > 50 {
-                    format!("{}...", String::from_utf8_lossy(&val[..50]))
-                } else {
-                    String::from_utf8_lossy(val).to_string()
-                };
+                let original_val_preview = original_preview(val, include_original);
 
                 // Check for explicit rule
                 let explicit_strategy = self
@@ -610,6 +605,7 @@ mod tests {
             limits: None,
             health_check: None,
             audit: None,
+            logging: None,
         };
         let state = AppState::new_for_test(config, "proxy.yaml".to_string());
         let mut anonymizer = Anonymizer::new(state, 1);
@@ -636,6 +632,45 @@ mod tests {
         assert_eq!(val1, other, "Non-PII data should be unchanged");
     }
 
+    async fn logged_details_for_email_row(logging: Option<crate::config::LoggingConfig>) -> String {
+        let config = AppConfig {
+            rules: vec![],
+            logging,
+            ..Default::default()
+        };
+        let state = AppState::new_for_test(config, "proxy.yaml".to_string());
+        let mut anonymizer = Anonymizer::new(state.clone(), 1);
+        let row = DataRow {
+            values: vec![Some(BytesMut::from("secret.person@example.com".as_bytes()))],
+        };
+        anonymizer.on_data_row(row).await.unwrap();
+        let logs = state.logs.read().await;
+        logs.iter()
+            .filter_map(|l| l.details.as_ref().map(|d| d.to_string()))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[tokio::test]
+    async fn logs_do_not_contain_original_values_by_default() {
+        let details = logged_details_for_email_row(None).await;
+        assert!(!details.is_empty(), "masking should have been logged");
+        assert!(
+            !details.contains("secret.person"),
+            "leaked original: {details}"
+        );
+        assert!(details.contains("[redacted]"));
+    }
+
+    #[tokio::test]
+    async fn logs_contain_original_values_only_when_enabled() {
+        let details = logged_details_for_email_row(Some(crate::config::LoggingConfig {
+            include_original: true,
+        }))
+        .await;
+        assert!(details.contains("secret.person@example.com"), "{details}");
+    }
+
     #[tokio::test]
     async fn test_explicit_rule_overrides_heuristic() {
         let config = AppConfig {
@@ -652,6 +687,7 @@ mod tests {
             limits: None,
             health_check: None,
             audit: None,
+            logging: None,
         };
         let state = AppState::new_for_test(config, "proxy.yaml".to_string());
         let mut anonymizer = Anonymizer::new(state, 1);
@@ -701,6 +737,7 @@ mod tests {
             limits: None,
             health_check: None,
             audit: None,
+            logging: None,
         };
         let state = AppState::new_for_test(config, "proxy.yaml".to_string());
         let mut anonymizer = Anonymizer::new(state, 1);
@@ -754,6 +791,7 @@ mod tests {
             limits: None,
             health_check: None,
             audit: None,
+            logging: None,
         };
         let state = AppState::new_for_test(config, "proxy.yaml".to_string());
         let mut anonymizer = Anonymizer::new(state, 1);
@@ -802,6 +840,7 @@ mod tests {
             limits: None,
             health_check: None,
             audit: None,
+            logging: None,
         };
         let state = AppState::new_for_test(config, "proxy.yaml".to_string());
         let mut anonymizer = Anonymizer::new(state, 1);
@@ -846,6 +885,7 @@ mod tests {
             limits: None,
             health_check: None,
             audit: None,
+            logging: None,
         };
         let state = AppState::new_for_test(config, "proxy.yaml".to_string());
         let mut anonymizer = Anonymizer::new(state, 1);
@@ -901,6 +941,7 @@ mod tests {
             limits: None,
             health_check: None,
             audit: None,
+            logging: None,
         };
         let state = AppState::new_for_test(config, "proxy.yaml".to_string());
         let mut anonymizer = Anonymizer::new(state, 1);
@@ -949,6 +990,7 @@ mod tests {
             limits: None,
             health_check: None,
             audit: None,
+            logging: None,
         };
         let state = AppState::new_for_test(config, "proxy.yaml".to_string());
         let mut anonymizer = Anonymizer::new(state, 1);
@@ -986,6 +1028,7 @@ mod tests {
             limits: None,
             health_check: None,
             audit: None,
+            logging: None,
         };
         let state = AppState::new_for_test(config, "proxy.yaml".to_string());
         let mut anonymizer = Anonymizer::new(state, 1);
@@ -1017,6 +1060,7 @@ mod tests {
             limits: None,
             health_check: None,
             audit: None,
+            logging: None,
         };
         let state = AppState::new_for_test(config, "proxy.yaml".to_string());
         let mut anonymizer = Anonymizer::new(state, 1);

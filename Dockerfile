@@ -26,4 +26,4 @@ USER 65532:65532
 EXPOSE 6543
 EXPOSE 3001
 
-CMD ["./iron-veil", "--upstream-host", "postgres", "--upstream-port", "5432", "--config", "proxy.yaml"]
+CMD ["./iron-veil", "--upstream-host", "postgres", "--upstream-port", "5432", "--config", "proxy.yaml", "--api-bind", "0.0.0.0"]
