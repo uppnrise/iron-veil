@@ -23,6 +23,35 @@ pub struct AppConfig {
     pub audit: Option<AuditConfig>,
     #[serde(default)]
     pub logging: Option<LoggingConfig>,
+    #[serde(default)]
+    pub masking: Option<MaskingConfig>,
+}
+
+/// What to do when a masking rule cannot be applied to a value.
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MaskingOnError {
+    /// Forward the unmasked value and count the error (historic behavior).
+    #[default]
+    Passthrough,
+    /// Close the client connection instead of forwarding an unmasked value.
+    DropConnection,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, Default)]
+pub struct MaskingConfig {
+    #[serde(default)]
+    pub on_error: MaskingOnError,
+}
+
+impl AppConfig {
+    /// Effective policy for masking failures.
+    pub fn masking_on_error(&self) -> MaskingOnError {
+        self.masking
+            .as_ref()
+            .map(|m| m.on_error)
+            .unwrap_or_default()
+    }
 }
 
 /// Controls how much real data may appear in logs served by the management API.
@@ -288,6 +317,7 @@ impl Default for AppConfig {
             health_check: None,
             audit: None,
             logging: None,
+            masking: None,
         }
     }
 }
@@ -313,6 +343,24 @@ mod tests {
             upstream_pool_size: size,
             upstream_pool_wait_timeout_secs: 5,
         }
+    }
+
+    #[test]
+    fn masking_on_error_defaults_to_passthrough_and_parses() {
+        let cfg: AppConfig = serde_yaml_ng::from_str("rules: []\n").unwrap();
+        assert_eq!(cfg.masking_on_error(), MaskingOnError::Passthrough);
+        let cfg: AppConfig =
+            serde_yaml_ng::from_str("rules: []\nmasking:\n  on_error: drop_connection\n").unwrap();
+        assert_eq!(cfg.masking_on_error(), MaskingOnError::DropConnection);
+        let cfg: AppConfig = serde_yaml_ng::from_str("rules: []\nmasking: {}\n").unwrap();
+        assert_eq!(cfg.masking_on_error(), MaskingOnError::Passthrough);
+    }
+
+    #[test]
+    fn masking_on_error_rejects_unknown_value() {
+        let res: Result<AppConfig, _> =
+            serde_yaml_ng::from_str("rules: []\nmasking:\n  on_error: ignore\n");
+        assert!(res.is_err());
     }
 
     #[test]

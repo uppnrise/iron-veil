@@ -156,10 +156,75 @@ fn mask_postgres_array(raw: &str, scanner: &PiiScanner) -> Option<String> {
     }
 }
 
+use crate::config::MaskingOnError;
 use crate::state::{AppState, LogEntry};
 use chrono::Utc;
 use serde_json::json;
 use tracing::instrument;
+
+/// Result of applying the explicit `json` strategy to one value.
+enum JsonMask {
+    /// Masked output differs from the input.
+    Masked(String),
+    /// Valid JSON with nothing to mask.
+    Unchanged,
+    /// The value could not be processed (reason contains no value data).
+    Failed(&'static str),
+}
+
+fn mask_json_value(val: &[u8], scanner: &PiiScanner) -> JsonMask {
+    let Ok(s) = std::str::from_utf8(val) else {
+        return JsonMask::Failed("value is not valid UTF-8");
+    };
+    if s.trim().is_empty() {
+        // Nothing to mask, and not a failure: an empty value cannot leak anything.
+        return JsonMask::Unchanged;
+    }
+    let Ok(mut json_val) = serde_json::from_str::<serde_json::Value>(s) else {
+        return JsonMask::Failed("value is not valid JSON");
+    };
+    mask_json_recursively(&mut json_val, scanner);
+    match serde_json::to_string(&json_val) {
+        Ok(new_json) if new_json.as_bytes() != val => JsonMask::Masked(new_json),
+        Ok(_) => JsonMask::Unchanged,
+        Err(_) => JsonMask::Failed("masked JSON could not be serialized"),
+    }
+}
+
+/// Record a masking failure and, when the policy is fail-closed, return an
+/// error so the caller drops the connection instead of forwarding the value.
+async fn on_masking_failure(
+    state: &AppState,
+    connection_id: usize,
+    column_idx: usize,
+    reason: &'static str,
+) -> Result<()> {
+    metrics::record_masking_error();
+    let policy = state.config.read().await.masking_on_error();
+    let drop_conn = policy == MaskingOnError::DropConnection;
+    // Only the fail-closed path writes a log entry (once per connection, since the
+    // connection ends); passthrough just counts, so a bad column cannot flood the log.
+    if drop_conn {
+        state
+            .add_log(LogEntry {
+                id: format!("{:x}", rand::random::<u128>()),
+                timestamp: Utc::now(),
+                connection_id,
+                event_type: "MaskingError".to_string(),
+                content: format!("Masking failed for column {column_idx}: {reason}"),
+                details: Some(json!({
+                    "column_idx": column_idx,
+                    "reason": reason,
+                    "action": "drop_connection"
+                })),
+            })
+            .await;
+    }
+    if drop_conn {
+        anyhow::bail!("masking failed for column {column_idx} ({reason}); dropping connection");
+    }
+    Ok(())
+}
 
 pub trait PacketInterceptor {
     fn on_row_description(
@@ -268,32 +333,23 @@ impl PacketInterceptor for Anonymizer {
 
                 // Handle explicit JSON strategy
                 if let Some("json") = explicit_strategy {
-                    match std::str::from_utf8(val) {
-                        Ok(s) => match serde_json::from_str::<serde_json::Value>(s) {
-                            Ok(mut json_val) => {
-                                mask_json_recursively(&mut json_val, &self.scanner);
-                                match serde_json::to_string(&json_val) {
-                                    Ok(new_json) => {
-                                        if new_json.as_bytes() != &val[..] {
-                                            val.clear();
-                                            val.extend_from_slice(new_json.as_bytes());
-                                            changed_any = true;
-                                            // Record masking stats for JSON
-                                            self.state.record_masking("json").await;
-                                            changes_log.push(json!({
-                                                "column_idx": i,
-                                                "strategy": "json",
-                                                "original": original_val_preview,
-                                                "masked": "(JSON Masked)"
-                                            }));
-                                        }
-                                    }
-                                    Err(_) => metrics::record_masking_error(),
-                                }
-                            }
-                            Err(_) => metrics::record_masking_error(),
-                        },
-                        Err(_) => metrics::record_masking_error(),
+                    match mask_json_value(val, &self.scanner) {
+                        JsonMask::Masked(new_json) => {
+                            val.clear();
+                            val.extend_from_slice(new_json.as_bytes());
+                            changed_any = true;
+                            self.state.record_masking("json").await;
+                            changes_log.push(json!({
+                                "column_idx": i,
+                                "strategy": "json",
+                                "original": original_val_preview,
+                                "masked": "(JSON Masked)"
+                            }));
+                        }
+                        JsonMask::Unchanged => {}
+                        JsonMask::Failed(reason) => {
+                            on_masking_failure(&self.state, self.connection_id, i, reason).await?;
+                        }
                     }
                     continue;
                 }
@@ -497,33 +553,24 @@ impl MySqlPacketInterceptor for MySqlAnonymizer {
 
                 // Handle explicit JSON strategy
                 if let Some("json") = explicit_strategy {
-                    match std::str::from_utf8(val) {
-                        Ok(s) => match serde_json::from_str::<serde_json::Value>(s) {
-                            Ok(mut json_val) => {
-                                mask_json_recursively(&mut json_val, &self.scanner);
-                                match serde_json::to_string(&json_val) {
-                                    Ok(new_json) => {
-                                        if new_json.as_bytes() != &val[..] {
-                                            val.clear();
-                                            val.extend_from_slice(new_json.as_bytes());
-                                            changed_any = true;
-                                            // Record masking stats for JSON
-                                            self.state.record_masking("json").await;
-                                            changes_log.push(json!({
-                                                "column_idx": i,
-                                                "column_name": self.column_names.get(i).unwrap_or(&"?".to_string()),
-                                                "strategy": "json",
-                                                "original": original_val_preview,
-                                                "masked": "(JSON Masked)"
-                                            }));
-                                        }
-                                    }
-                                    Err(_) => metrics::record_masking_error(),
-                                }
-                            }
-                            Err(_) => metrics::record_masking_error(),
-                        },
-                        Err(_) => metrics::record_masking_error(),
+                    match mask_json_value(val, &self.scanner) {
+                        JsonMask::Masked(new_json) => {
+                            val.clear();
+                            val.extend_from_slice(new_json.as_bytes());
+                            changed_any = true;
+                            self.state.record_masking("json").await;
+                            changes_log.push(json!({
+                                "column_idx": i,
+                                "column_name": self.column_names.get(i).unwrap_or(&"?".to_string()),
+                                "strategy": "json",
+                                "original": original_val_preview,
+                                "masked": "(JSON Masked)"
+                            }));
+                        }
+                        JsonMask::Unchanged => {}
+                        JsonMask::Failed(reason) => {
+                            on_masking_failure(&self.state, self.connection_id, i, reason).await?;
+                        }
                     }
                     continue;
                 }
@@ -606,6 +653,7 @@ mod tests {
             health_check: None,
             audit: None,
             logging: None,
+            masking: None,
         };
         let state = AppState::new_for_test(config, "proxy.yaml".to_string());
         let mut anonymizer = Anonymizer::new(state, 1);
@@ -671,6 +719,161 @@ mod tests {
         assert!(details.contains("secret.person@example.com"), "{details}");
     }
 
+    fn json_rule_state(on_error: crate::config::MaskingOnError) -> AppState {
+        let config = AppConfig {
+            rules: vec![MaskingRule {
+                table: None,
+                column: "doc".to_string(),
+                strategy: "json".to_string(),
+            }],
+            masking: Some(crate::config::MaskingConfig { on_error }),
+            ..Default::default()
+        };
+        AppState::new_for_test(config, "proxy.yaml".to_string())
+    }
+
+    fn doc_desc() -> RowDescription {
+        RowDescription {
+            fields: vec![FieldDescription {
+                name: bytes::Bytes::from_static(b"doc"),
+                table_oid: 0,
+                column_index: 0,
+                type_oid: 0,
+                type_len: 0,
+                type_modifier: 0,
+                format_code: 0,
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn pg_json_failure_passes_through_by_default() {
+        let state = json_rule_state(crate::config::MaskingOnError::Passthrough);
+        let mut a = Anonymizer::new(state, 1);
+        a.on_row_description(&doc_desc()).await;
+        for raw in [&b"not json secret@example.com"[..], &[0xff, 0xfe, 0x00][..]] {
+            let row = DataRow {
+                values: vec![Some(BytesMut::from(raw))],
+            };
+            let out = a.on_data_row(row).await.unwrap();
+            assert_eq!(&out.values[0].as_ref().unwrap()[..], raw);
+        }
+    }
+
+    #[tokio::test]
+    async fn pg_json_failure_drops_connection_when_configured() {
+        let state = json_rule_state(crate::config::MaskingOnError::DropConnection);
+        let mut a = Anonymizer::new(state.clone(), 1);
+        a.on_row_description(&doc_desc()).await;
+        for raw in [&b"not json secret@example.com"[..], &[0xff, 0xfe, 0x00][..]] {
+            let row = DataRow {
+                values: vec![Some(BytesMut::from(raw))],
+            };
+            assert!(a.on_data_row(row).await.is_err());
+        }
+        // Valid JSON still works.
+        let row = DataRow {
+            values: vec![Some(BytesMut::from(&b"{\"a\":1}"[..]))],
+        };
+        assert!(a.on_data_row(row).await.is_ok());
+        let logs = state.logs.read().await;
+        assert!(logs.iter().any(|l| l.event_type == "MaskingError"));
+        let all = logs
+            .iter()
+            .map(|l| format!("{} {:?}", l.content, l.details))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!all.contains("secret@example.com"), "leaked: {all}");
+    }
+
+    #[tokio::test]
+    async fn pg_json_passthrough_does_not_flood_logs_and_empty_is_not_a_failure() {
+        for policy in [
+            crate::config::MaskingOnError::Passthrough,
+            crate::config::MaskingOnError::DropConnection,
+        ] {
+            let state = json_rule_state(policy);
+            let mut a = Anonymizer::new(state.clone(), 1);
+            a.on_row_description(&doc_desc()).await;
+            for raw in [&b""[..], &b"   "[..]] {
+                let row = DataRow {
+                    values: vec![Some(BytesMut::from(raw))],
+                };
+                assert!(a.on_data_row(row).await.is_ok(), "{policy:?}");
+            }
+        }
+        let state = json_rule_state(crate::config::MaskingOnError::Passthrough);
+        let mut a = Anonymizer::new(state.clone(), 1);
+        a.on_row_description(&doc_desc()).await;
+        for _ in 0..500 {
+            let row = DataRow {
+                values: vec![Some(BytesMut::from(&b"bad"[..]))],
+            };
+            a.on_data_row(row).await.unwrap();
+        }
+        assert!(state.logs.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn drop_connection_is_a_noop_when_masking_is_disabled() {
+        let config = AppConfig {
+            masking_enabled: false,
+            rules: vec![MaskingRule {
+                table: None,
+                column: "doc".to_string(),
+                strategy: "json".to_string(),
+            }],
+            masking: Some(crate::config::MaskingConfig {
+                on_error: crate::config::MaskingOnError::DropConnection,
+            }),
+            ..Default::default()
+        };
+        let state = AppState::new_for_test(config, "proxy.yaml".to_string());
+        let mut a = Anonymizer::new(state, 1);
+        a.on_row_description(&doc_desc()).await;
+        let row = DataRow {
+            values: vec![Some(BytesMut::from(&b"bad"[..]))],
+        };
+        assert!(a.on_data_row(row).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn mysql_json_failure_respects_policy() {
+        use crate::protocol::mysql::{ColumnDefinition, ResultRow};
+        let col = ColumnDefinition {
+            sequence_id: 0,
+            catalog: Default::default(),
+            schema: Default::default(),
+            table: Default::default(),
+            org_table: Default::default(),
+            name: bytes::Bytes::from_static(b"doc"),
+            org_name: Default::default(),
+            character_set: 0,
+            column_length: 0,
+            column_type: 0,
+            flags: 0,
+            decimals: 0,
+        };
+        for (policy, expect_err) in [
+            (crate::config::MaskingOnError::Passthrough, false),
+            (crate::config::MaskingOnError::DropConnection, true),
+        ] {
+            let state = json_rule_state(policy);
+            let mut a = MySqlAnonymizer::new(state, 1);
+            a.on_column_definition(&col).await;
+            let row = ResultRow {
+                sequence_id: 0,
+                values: vec![Some(BytesMut::from(&b"nope secret@example.com"[..]))],
+            };
+            assert_eq!(a.on_result_row(row).await.is_err(), expect_err);
+            let row = ResultRow {
+                sequence_id: 0,
+                values: vec![Some(BytesMut::from(&[0xff, 0xfe][..]))],
+            };
+            assert_eq!(a.on_result_row(row).await.is_err(), expect_err);
+        }
+    }
+
     #[tokio::test]
     async fn test_explicit_rule_overrides_heuristic() {
         let config = AppConfig {
@@ -688,6 +891,7 @@ mod tests {
             health_check: None,
             audit: None,
             logging: None,
+            masking: None,
         };
         let state = AppState::new_for_test(config, "proxy.yaml".to_string());
         let mut anonymizer = Anonymizer::new(state, 1);
@@ -738,6 +942,7 @@ mod tests {
             health_check: None,
             audit: None,
             logging: None,
+            masking: None,
         };
         let state = AppState::new_for_test(config, "proxy.yaml".to_string());
         let mut anonymizer = Anonymizer::new(state, 1);
@@ -792,6 +997,7 @@ mod tests {
             health_check: None,
             audit: None,
             logging: None,
+            masking: None,
         };
         let state = AppState::new_for_test(config, "proxy.yaml".to_string());
         let mut anonymizer = Anonymizer::new(state, 1);
@@ -841,6 +1047,7 @@ mod tests {
             health_check: None,
             audit: None,
             logging: None,
+            masking: None,
         };
         let state = AppState::new_for_test(config, "proxy.yaml".to_string());
         let mut anonymizer = Anonymizer::new(state, 1);
@@ -886,6 +1093,7 @@ mod tests {
             health_check: None,
             audit: None,
             logging: None,
+            masking: None,
         };
         let state = AppState::new_for_test(config, "proxy.yaml".to_string());
         let mut anonymizer = Anonymizer::new(state, 1);
@@ -942,6 +1150,7 @@ mod tests {
             health_check: None,
             audit: None,
             logging: None,
+            masking: None,
         };
         let state = AppState::new_for_test(config, "proxy.yaml".to_string());
         let mut anonymizer = Anonymizer::new(state, 1);
@@ -991,6 +1200,7 @@ mod tests {
             health_check: None,
             audit: None,
             logging: None,
+            masking: None,
         };
         let state = AppState::new_for_test(config, "proxy.yaml".to_string());
         let mut anonymizer = Anonymizer::new(state, 1);
@@ -1029,6 +1239,7 @@ mod tests {
             health_check: None,
             audit: None,
             logging: None,
+            masking: None,
         };
         let state = AppState::new_for_test(config, "proxy.yaml".to_string());
         let mut anonymizer = Anonymizer::new(state, 1);
@@ -1061,6 +1272,7 @@ mod tests {
             health_check: None,
             audit: None,
             logging: None,
+            masking: None,
         };
         let state = AppState::new_for_test(config, "proxy.yaml".to_string());
         let mut anonymizer = Anonymizer::new(state, 1);

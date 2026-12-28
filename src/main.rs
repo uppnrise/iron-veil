@@ -584,6 +584,11 @@ async fn main() -> Result<()> {
         if let Some(w) = cfg.limits.as_ref().and_then(|l| l.pool_size_warning()) {
             warn!("{w}");
         }
+        if cfg.masking_on_error() == config::MaskingOnError::DropConnection {
+            info!(
+                "masking.on_error = drop_connection: connections are closed when a masking rule cannot be applied"
+            );
+        }
         state.api_auth_required.store(
             !api_bind.is_loopback() && !args.allow_unauthenticated_api,
             Ordering::Relaxed,

@@ -7,7 +7,11 @@ use crate::scanner::{PiiScanner, PiiType};
 use crate::state::DbProtocol;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 use thiserror::Error;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio_postgres::config::SslMode;
 use tokio_postgres::{Client, NoTls};
 use tracing::{debug, info, instrument, warn};
 
@@ -22,6 +26,142 @@ pub enum ScanError {
     UnsupportedProtocol(DbProtocol),
     #[error("Authentication required: please provide database credentials")]
     AuthRequired,
+    #[error("Invalid scan request: {0}")]
+    InvalidRequest(String),
+    #[error("Too many scans are already running; retry later")]
+    Busy,
+    #[error("Scan exceeded its time limit")]
+    Timeout,
+}
+
+/// Upper bound for `sample_size`; larger requests are clamped.
+pub const MAX_SAMPLE_SIZE: usize = 1000;
+/// Maximum number of scans/schema reads running at the same time.
+pub const MAX_CONCURRENT_SCANS: usize = 2;
+/// Wall-clock limit for one scan or schema read.
+pub const SCAN_TIMEOUT: Duration = Duration::from_secs(120);
+/// Per-statement limit applied inside the scanner's transaction (milliseconds).
+const STATEMENT_TIMEOUT_MS: u64 = 30_000;
+/// Sampled text values are truncated to this many characters server-side.
+pub const MAX_SAMPLE_VALUE_CHARS: usize = 4096;
+/// PostgreSQL identifiers (schema, role, database names) are at most 63 bytes.
+const MAX_NAME_BYTES: usize = 63;
+
+/// Validate request fields before any permit is taken or connection is made.
+pub fn validate_request(config: &ScanConfig) -> Result<(), ScanError> {
+    for (label, value) in [
+        ("username", &config.username),
+        ("database", &config.database),
+        ("schema", &config.schema),
+    ] {
+        if value.is_empty() || value.len() > MAX_NAME_BYTES || value.contains('\0') {
+            return Err(ScanError::InvalidRequest(format!(
+                "{label} must be 1-{MAX_NAME_BYTES} bytes and must not contain NUL"
+            )));
+        }
+    }
+    if config.password.contains('\0') {
+        return Err(ScanError::InvalidRequest(
+            "password must not contain NUL".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Build the sampling query: only the given columns, truncated server-side.
+pub fn build_sample_query(
+    schema: &str,
+    table: &str,
+    columns: &[&str],
+    limit: usize,
+) -> Result<String, ScanError> {
+    let select_list = columns
+        .iter()
+        .map(|c| {
+            let q = quote_ident(c)?;
+            Ok(format!("left({q}::text, {MAX_SAMPLE_VALUE_CHARS}) AS {q}"))
+        })
+        .collect::<Result<Vec<_>, ScanError>>()?
+        .join(", ");
+    Ok(format!(
+        "SELECT {select_list} FROM {}.{} LIMIT {limit}",
+        quote_ident(schema)?,
+        quote_ident(table)?,
+    ))
+}
+
+/// Aborts the spawned connection task when dropped.
+struct ConnTask(tokio::task::JoinHandle<()>);
+
+impl Drop for ConnTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Clamp a requested sample size into `1..=MAX_SAMPLE_SIZE`.
+pub fn effective_sample_size(requested: usize) -> usize {
+    requested.clamp(1, MAX_SAMPLE_SIZE)
+}
+
+/// Quote a PostgreSQL identifier (`"` doubled). NUL bytes and empty names are rejected.
+pub fn quote_ident(name: &str) -> Result<String, ScanError> {
+    if name.is_empty() || name.contains('\0') {
+        return Err(ScanError::InvalidRequest(
+            "identifier must be non-empty and must not contain NUL".to_string(),
+        ));
+    }
+    Ok(format!("\"{}\"", name.replace('"', "\"\"")))
+}
+
+/// Build connection settings from structured fields. Nothing is parsed from a
+/// string, so user-supplied credentials/database names cannot add hosts or options.
+pub fn build_pg_config(host: &str, port: u16, config: &ScanConfig) -> tokio_postgres::Config {
+    let mut c = tokio_postgres::Config::new();
+    c.host(host)
+        .port(port)
+        .user(&config.username)
+        .password(config.password.as_bytes())
+        .dbname(&config.database)
+        .ssl_mode(SslMode::Prefer)
+        .connect_timeout(Duration::from_secs(10));
+    c
+}
+
+/// Bounds how many scans run concurrently.
+pub struct ScanLimiter {
+    permits: Arc<Semaphore>,
+}
+
+impl ScanLimiter {
+    pub fn new(max: usize) -> Self {
+        Self {
+            permits: Arc::new(Semaphore::new(max)),
+        }
+    }
+
+    pub fn acquire(&self) -> Result<OwnedSemaphorePermit, ScanError> {
+        self.permits
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| ScanError::Busy)
+    }
+}
+
+static SCAN_LIMITER: LazyLock<ScanLimiter> =
+    LazyLock::new(|| ScanLimiter::new(MAX_CONCURRENT_SCANS));
+
+/// Run `fut` while holding a scan permit and under a wall-clock limit.
+pub async fn run_limited<T>(
+    limiter: &ScanLimiter,
+    timeout: Duration,
+    fut: impl std::future::Future<Output = Result<T, ScanError>>,
+) -> Result<T, ScanError> {
+    let _permit = limiter.acquire()?;
+    match tokio::time::timeout(timeout, fut).await {
+        Ok(result) => result,
+        Err(_) => Err(ScanError::Timeout),
+    }
 }
 
 /// Configuration for database scanning
@@ -137,9 +277,17 @@ impl DbScanner {
         if !Self::has_required_credentials(config) {
             return Err(ScanError::AuthRequired);
         }
+        validate_request(config)?;
 
         match self.protocol {
-            DbProtocol::Postgres => self.scan_postgres(config, start).await,
+            DbProtocol::Postgres => {
+                run_limited(
+                    &SCAN_LIMITER,
+                    SCAN_TIMEOUT,
+                    self.scan_postgres(config, start),
+                )
+                .await
+            }
             DbProtocol::MySql => {
                 // MySQL support coming in future
                 Err(ScanError::UnsupportedProtocol(DbProtocol::MySql))
@@ -153,9 +301,17 @@ impl DbScanner {
         if !Self::has_required_credentials(config) {
             return Err(ScanError::AuthRequired);
         }
+        validate_request(config)?;
 
         match self.protocol {
-            DbProtocol::Postgres => self.get_postgres_schema(config).await,
+            DbProtocol::Postgres => {
+                run_limited(
+                    &SCAN_LIMITER,
+                    SCAN_TIMEOUT,
+                    self.get_postgres_schema(config),
+                )
+                .await
+            }
             DbProtocol::MySql => Err(ScanError::UnsupportedProtocol(DbProtocol::MySql)),
         }
     }
@@ -170,7 +326,7 @@ impl DbScanner {
         config: &ScanConfig,
         start: std::time::Instant,
     ) -> Result<ScanResult, ScanError> {
-        let client = self.connect_postgres(config).await?;
+        let (client, conn) = self.connect_postgres(config).await?;
 
         // Get all columns from information_schema
         let columns = self.get_postgres_columns(&client, &config.schema).await?;
@@ -206,9 +362,26 @@ impl DbScanner {
 
         for (table_name, table_columns) in &tables {
             // Sample data from this table
-            let sample_data = self
-                .sample_postgres_table(&client, &config.schema, table_name, config.sample_size)
-                .await?;
+            let scannable: Vec<&str> = table_columns
+                .iter()
+                .filter(|c| self.is_scannable_type(&c.data_type))
+                .map(|c| c.column_name.as_str())
+                .collect();
+            let sample_data = if scannable.is_empty() {
+                Vec::new()
+            } else {
+                Self::begin_read_only(&client)
+                    .await
+                    .map_err(|e| ScanError::QueryFailed(e.to_string()))?;
+                self.sample_postgres_table(
+                    &client,
+                    &config.schema,
+                    table_name,
+                    &scannable,
+                    effective_sample_size(config.sample_size),
+                )
+                .await?
+            };
 
             for col in table_columns {
                 columns_scanned += 1;
@@ -274,6 +447,7 @@ impl DbScanner {
             }
         }
 
+        Self::finish(client, conn).await;
         let duration = start.elapsed();
 
         Ok(ScanResult {
@@ -288,37 +462,54 @@ impl DbScanner {
     }
 
     /// Connect to PostgreSQL database
-    async fn connect_postgres(&self, config: &ScanConfig) -> Result<Client, ScanError> {
-        let conn_str = format!(
-            "host={} port={} user={} password={} dbname={} sslmode=prefer connect_timeout=10",
-            self.host, self.port, config.username, config.password, config.database
-        );
-
+    async fn connect_postgres(&self, config: &ScanConfig) -> Result<(Client, ConnTask), ScanError> {
         debug!(
             "Connecting to PostgreSQL: host={}, port={}, db={}",
             self.host, self.port, config.database
         );
 
-        let (client, connection) =
-            tokio_postgres::connect(&conn_str, NoTls)
-                .await
-                .map_err(|e| {
-                    warn!("PostgreSQL connection failed: {}", e);
-                    ScanError::ConnectionFailed(format!("{}", e))
-                })?;
+        let pg_config = build_pg_config(&self.host, self.port, config);
+        let (client, connection) = pg_config.connect(NoTls).await.map_err(|e| {
+            warn!("PostgreSQL connection failed: {}", e);
+            ScanError::ConnectionFailed(format!("{}", e))
+        })?;
 
-        // Spawn connection handler
-        tokio::spawn(async move {
+        // Spawn connection handler; aborted when the guard is dropped.
+        let conn_task = ConnTask(tokio::spawn(async move {
             if let Err(e) = connection.await {
                 warn!("PostgreSQL connection error: {}", e);
             }
-        });
+        }));
+
+        // Work runs in short read-only transactions with a statement timeout.
+        // SET LOCAL ends with the transaction, so nothing leaks into pooled sessions.
+        Self::begin_read_only(&client)
+            .await
+            .map_err(|e| ScanError::ConnectionFailed(format!("session setup failed: {e}")))?;
 
         info!(
             "Connected to PostgreSQL at {}:{}/{}",
             self.host, self.port, config.database
         );
-        Ok(client)
+        Ok((client, conn_task))
+    }
+
+    /// Start a fresh read-only transaction (ending any previous one first, which also
+    /// recovers from an aborted transaction and releases table locks held so far).
+    async fn begin_read_only(client: &Client) -> Result<(), tokio_postgres::Error> {
+        client
+            .batch_execute(&format!(
+                "ROLLBACK; BEGIN READ ONLY; SET LOCAL statement_timeout = {STATEMENT_TIMEOUT_MS}"
+            ))
+            .await
+    }
+
+    /// End the current transaction and close the connection in order (client first,
+    /// so the driver sends Terminate before the connection task is aborted).
+    async fn finish(client: Client, conn: ConnTask) {
+        let _ = client.batch_execute("ROLLBACK").await;
+        drop(client);
+        drop(conn);
     }
 
     /// Get column information from PostgreSQL information_schema
@@ -362,7 +553,7 @@ impl DbScanner {
 
     /// Get PostgreSQL schema information
     async fn get_postgres_schema(&self, config: &ScanConfig) -> Result<SchemaInfo, ScanError> {
-        let client = self.connect_postgres(config).await?;
+        let (client, conn) = self.connect_postgres(config).await?;
         let columns = self.get_postgres_columns(&client, &config.schema).await?;
 
         // Group by table
@@ -381,10 +572,18 @@ impl DbScanner {
                 continue;
             }
 
-            let row_count = self
+            // A failed count must not poison the next table: start a fresh transaction.
+            let _ = Self::begin_read_only(&client).await;
+            let row_count = match self
                 .get_table_row_count(&client, &config.schema, &table_name)
                 .await
-                .ok();
+            {
+                Ok(n) => Some(n),
+                Err(e) => {
+                    warn!("Row count for {} failed: {}", table_name, e);
+                    None
+                }
+            };
 
             tables.push(TableInfo {
                 name: table_name,
@@ -395,6 +594,7 @@ impl DbScanner {
 
         // Sort tables by name
         tables.sort_by(|a, b| a.name.cmp(&b.name));
+        Self::finish(client, conn).await;
 
         Ok(SchemaInfo {
             database: config.database.clone(),
@@ -429,16 +629,16 @@ impl DbScanner {
         }
     }
 
-    /// Sample data from a PostgreSQL table
+    /// Sample data from a PostgreSQL table (only the given text columns)
     async fn sample_postgres_table(
         &self,
         client: &Client,
         schema: &str,
         table: &str,
+        columns: &[&str],
         limit: usize,
     ) -> Result<Vec<HashMap<String, Option<String>>>, ScanError> {
-        // Use TABLESAMPLE for large tables, or LIMIT for smaller ones
-        let query = format!(r#"SELECT * FROM "{}"."{}" LIMIT {}"#, schema, table, limit);
+        let query = build_sample_query(schema, table, columns, limit)?;
 
         let rows = client.query(&query, &[]).await.map_err(|e| {
             ScanError::QueryFailed(format!("Failed to sample {}.{}: {}", schema, table, e))
@@ -447,36 +647,16 @@ impl DbScanner {
         let result: Vec<HashMap<String, Option<String>>> = rows
             .iter()
             .map(|row| {
-                let mut map = HashMap::new();
-                for (idx, col) in row.columns().iter().enumerate() {
-                    // Try to get value as string
-                    let value: Option<String> = match col.type_().name() {
-                        "int2" | "int4" | "int8" | "float4" | "float8" | "numeric" => {
-                            // Handle numeric types
-                            row.try_get::<_, Option<i64>>(idx)
-                                .ok()
-                                .flatten()
-                                .map(|v| v.to_string())
-                                .or_else(|| {
-                                    row.try_get::<_, Option<f64>>(idx)
-                                        .ok()
-                                        .flatten()
-                                        .map(|v| v.to_string())
-                                })
-                        }
-                        "bool" => row
-                            .try_get::<_, Option<bool>>(idx)
-                            .ok()
-                            .flatten()
-                            .map(|v| v.to_string()),
-                        _ => {
-                            // Try as string (covers varchar, text, char, etc.)
-                            row.try_get::<_, Option<String>>(idx).ok().flatten()
-                        }
-                    };
-                    map.insert(col.name().to_string(), value);
-                }
-                map
+                row.columns()
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, col)| {
+                        (
+                            col.name().to_string(),
+                            row.try_get::<_, Option<String>>(idx).ok().flatten(),
+                        )
+                    })
+                    .collect()
             })
             .collect();
 
@@ -605,16 +785,19 @@ impl DbScanner {
         (match_count, detected_type, sample_value)
     }
 
-    /// Mask a sample value for display (don't expose full PII)
+    /// Mask a sample value for display (don't expose full PII).
+    /// Works on characters, never on byte offsets, so multibyte values are safe.
     fn mask_sample(&self, value: &str) -> String {
-        let len = value.len();
-        if len <= 4 {
-            "*".repeat(len)
-        } else if len <= 8 {
-            format!("{}***{}", &value[..2], &value[len - 2..])
-        } else {
-            format!("{}***{}", &value[..3], &value[len - 3..])
-        }
+        let chars: Vec<char> = value.chars().collect();
+        let len = chars.len();
+        let keep = match len {
+            0..=4 => return "*".repeat(len),
+            5..=8 => 2,
+            _ => 3,
+        };
+        let head: String = chars[..keep].iter().collect();
+        let tail: String = chars[len - keep..].iter().collect();
+        format!("{head}***{tail}")
     }
 }
 
@@ -692,5 +875,173 @@ mod tests {
         assert_eq!(scanner.mask_sample("abcdefgh"), "ab***gh");
         assert_eq!(scanner.mask_sample("test@example.com"), "tes***com");
         assert_eq!(scanner.mask_sample("123-45-6789"), "123***789");
+    }
+
+    fn cfg(user: &str, pass: &str, db: &str) -> ScanConfig {
+        ScanConfig {
+            username: user.to_string(),
+            password: pass.to_string(),
+            database: db.to_string(),
+            sample_size: 100,
+            schema: "public".to_string(),
+            exclude_tables: vec![],
+            confidence_threshold: 0.5,
+        }
+    }
+
+    #[test]
+    fn config_builder_keeps_injected_fields_verbatim() {
+        let c = build_pg_config(
+            "db.internal",
+            5432,
+            &cfg("a password=b", "p w'd\\", "db host=evil.example port=1"),
+        );
+        assert_eq!(
+            c.get_hosts(),
+            &[tokio_postgres::config::Host::Tcp("db.internal".to_string())]
+        );
+        assert_eq!(c.get_ports(), &[5432]);
+        assert_eq!(c.get_user(), Some("a password=b"));
+        assert_eq!(c.get_password(), Some("p w'd\\".as_bytes()));
+        assert_eq!(c.get_dbname(), Some("db host=evil.example port=1"));
+    }
+
+    #[test]
+    fn quote_ident_escapes_quotes() {
+        assert_eq!(quote_ident("users").unwrap(), "\"users\"");
+        assert_eq!(quote_ident("a\"b").unwrap(), "\"a\"\"b\"");
+        assert_eq!(
+            quote_ident("x\"; DROP TABLE t; --").unwrap(),
+            "\"x\"\"; DROP TABLE t; --\""
+        );
+        assert_eq!(quote_ident("tablo_ü😀").unwrap(), "\"tablo_ü😀\"");
+    }
+
+    #[test]
+    fn quote_ident_rejects_nul_and_empty() {
+        assert!(matches!(
+            quote_ident("a\0b"),
+            Err(ScanError::InvalidRequest(_))
+        ));
+        assert!(matches!(quote_ident(""), Err(ScanError::InvalidRequest(_))));
+    }
+
+    #[test]
+    fn sample_size_is_clamped() {
+        assert_eq!(effective_sample_size(0), 1);
+        assert_eq!(effective_sample_size(1), 1);
+        assert_eq!(effective_sample_size(100), 100);
+        assert_eq!(effective_sample_size(5000), MAX_SAMPLE_SIZE);
+        assert_eq!(effective_sample_size(usize::MAX), MAX_SAMPLE_SIZE);
+    }
+
+    #[test]
+    fn mask_sample_handles_multibyte() {
+        let scanner = DbScanner::new("localhost".to_string(), 5432, DbProtocol::Postgres);
+        // Each of these used to slice inside a UTF-8 code point and panic.
+        assert_eq!(scanner.mask_sample("日本"), "**");
+        assert_eq!(scanner.mask_sample("日本語テスト"), "日本***スト");
+        assert_eq!(scanner.mask_sample("éééééééééé"), "ééé***ééé");
+        assert_eq!(scanner.mask_sample("😀😀😀😀😀😀😀😀😀"), "😀😀😀***😀😀😀");
+        assert_eq!(scanner.mask_sample(""), "");
+    }
+
+    #[test]
+    fn sample_query_quotes_everything_and_truncates_values() {
+        let q = build_sample_query("pub\"lic", "we\"ird;t", &["em\"ail", "n"], 50).unwrap();
+        assert_eq!(
+            q,
+            format!(
+                "SELECT left(\"em\"\"ail\"::text, {MAX_SAMPLE_VALUE_CHARS}) AS \"em\"\"ail\", \
+                 left(\"n\"::text, {MAX_SAMPLE_VALUE_CHARS}) AS \"n\" \
+                 FROM \"pub\"\"lic\".\"we\"\"ird;t\" LIMIT 50"
+            )
+        );
+        assert!(build_sample_query("public", "t", &["a\0"], 1).is_err());
+    }
+
+    #[test]
+    fn request_validation_rejects_bad_names() {
+        assert!(validate_request(&cfg("u", "p", "db")).is_ok());
+        let mut c = cfg("u", "p", "db");
+        c.schema = String::new();
+        assert!(matches!(
+            validate_request(&c),
+            Err(ScanError::InvalidRequest(_))
+        ));
+        c.schema = "a\0b".into();
+        assert!(matches!(
+            validate_request(&c),
+            Err(ScanError::InvalidRequest(_))
+        ));
+        c.schema = "s".repeat(64);
+        assert!(matches!(
+            validate_request(&c),
+            Err(ScanError::InvalidRequest(_))
+        ));
+        c.schema = "s".repeat(63);
+        assert!(validate_request(&c).is_ok());
+        assert!(matches!(
+            validate_request(&cfg("u\0", "p", "db")),
+            Err(ScanError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            validate_request(&cfg("u", "p\0", "db")),
+            Err(ScanError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            validate_request(&cfg("u", "p", "d".repeat(64).as_str())),
+            Err(ScanError::InvalidRequest(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn scan_rejects_invalid_request_before_connecting() {
+        let scanner = DbScanner::new("127.0.0.1".to_string(), 1, DbProtocol::Postgres);
+        let mut c = cfg("u", "p", "db");
+        c.schema = "a\0b".into();
+        assert!(matches!(
+            scanner.scan(&c).await,
+            Err(ScanError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            scanner.get_schema(&c).await,
+            Err(ScanError::InvalidRequest(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn scan_permits_are_limited_and_released() {
+        let limiter = ScanLimiter::new(2);
+        let a = limiter.acquire().unwrap();
+        let _b = limiter.acquire().unwrap();
+        assert!(matches!(limiter.acquire(), Err(ScanError::Busy)));
+        drop(a);
+        assert!(limiter.acquire().is_ok());
+    }
+
+    #[tokio::test]
+    async fn with_limits_times_out_and_releases_permit() {
+        let limiter = ScanLimiter::new(1);
+        let res: Result<(), ScanError> = run_limited(
+            &limiter,
+            std::time::Duration::from_millis(50),
+            std::future::pending(),
+        )
+        .await;
+        assert!(matches!(res, Err(ScanError::Timeout)));
+        assert!(limiter.acquire().is_ok(), "permit must be released");
+    }
+
+    #[tokio::test]
+    async fn with_limits_returns_busy_without_running_future() {
+        let limiter = ScanLimiter::new(1);
+        let _held = limiter.acquire().unwrap();
+        let res: Result<(), ScanError> =
+            run_limited(&limiter, std::time::Duration::from_secs(5), async {
+                panic!("must not run")
+            })
+            .await;
+        assert!(matches!(res, Err(ScanError::Busy)));
     }
 }

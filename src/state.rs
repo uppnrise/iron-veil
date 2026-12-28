@@ -518,6 +518,7 @@ mod tests {
             health_check: None,
             audit: None,
             logging: None,
+            masking: None,
         };
         let state = AppState::new_for_test(config, "proxy.yaml".to_string());
 
@@ -544,6 +545,7 @@ mod tests {
             health_check: None,
             audit: None,
             logging: None,
+            masking: None,
         };
         let state = AppState::new_for_test(config, "proxy.yaml".to_string());
 
@@ -570,6 +572,7 @@ mod tests {
             health_check: None,
             audit: None,
             logging: None,
+            masking: None,
         };
         let state = AppState::new_for_test(config, "proxy.yaml".to_string());
 
@@ -594,6 +597,7 @@ mod tests {
             health_check: None,
             audit: None,
             logging: None,
+            masking: None,
         };
         let state = AppState::new_for_test(config, "proxy.yaml".to_string());
 
@@ -623,6 +627,7 @@ mod tests {
             health_check: None,
             audit: None,
             logging: None,
+            masking: None,
         };
         let state = AppState::new_for_test(config, "proxy.yaml".to_string());
 
@@ -649,6 +654,7 @@ mod tests {
             health_check: None,
             audit: None,
             logging: None,
+            masking: None,
         };
         let state = AppState::new_for_test(config, "proxy.yaml".to_string()).with_metrics(handle);
 
@@ -699,6 +705,7 @@ mod tests {
             health_check: None,
             audit: None,
             logging: None,
+            masking: None,
         };
         let state = AppState::new_for_test(config, "proxy.yaml".to_string()).with_metrics(handle);
 

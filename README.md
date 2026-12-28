@@ -144,6 +144,10 @@ api:
 logging:
   include_original: false  # default false: original values are "[redacted]" and SQL literals become ?
 
+# Masking failure policy
+masking:
+  on_error: passthrough  # passthrough (default) | drop_connection. With drop_connection, a value that an explicit `json` rule cannot process (non-empty invalid JSON / not UTF-8, including binary-format jsonb) closes the client connection instead of being forwarded unmasked. Applies to explicit `json` rules only; heuristic detection (including binary-format columns), COPY and unmatched table-scoped rules are not covered
+
 # Connection Limits
 limits:
   max_connections: 1000  # Optional: max concurrent connections (default: 10000 when unset)
@@ -273,8 +277,13 @@ The management API runs on port 3001 and binds to `127.0.0.1` by default.
 
 - `401 Unauthorized` with code `auth_required` when `username` or `password` is missing/blank.
 - `501 Not Implemented` with code `unsupported_protocol` when IronVeil runs with `--protocol mysql`.
+- `400 Bad Request` with code `invalid_request` when `database` or `schema` is empty, or `username`, `database` or `schema` is longer than 63 bytes or contains a NUL byte, or `password` contains a NUL byte (an empty `username`/`password` is `401 auth_required`).
+- `429 Too Many Requests` with code `scan_busy` when 2 scans/schema reads are already running.
 - `502 Bad Gateway` with code `connection_failed` when upstream DB connection fails.
+- `504 Gateway Timeout` with code `scan_timeout` when a scan exceeds 120 seconds.
 - `500 Internal Server Error` with code `query_failed` when schema/query execution fails after connection.
+
+Scanner limits: `sample_size` is clamped to 1–1000 rows per table; each sampled text value is truncated to 4096 characters server-side; the scanner runs in short `READ ONLY` transactions (one per sampled table, so table locks are released quickly) with a 30 s `SET LOCAL statement_timeout` (nothing is changed at session level, so pooled connections are unaffected; an upstream that rejects `BEGIN READ ONLY` fails the scan with `connection_failed`); `username`, `password` and `database` are passed to the driver as structured fields (never interpolated into a connection string) and schema/table names are always quoted. Note: the scanner connects with `sslmode=prefer` but without TLS support, so the credentials in the request body reach the upstream unencrypted; only scan over a trusted network.
 
 ### Rule Upsert & Deduplication
 

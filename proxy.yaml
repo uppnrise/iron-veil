@@ -22,6 +22,8 @@ telemetry:
   otlp_endpoint: http://localhost:4317
   service_name: iron-veil
 api: null
+# masking:
+#   on_error: drop_connection  # default: passthrough
 limits:
   upstream_pool_size: 100
   upstream_pool_wait_timeout_secs: 5
