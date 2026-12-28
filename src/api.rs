@@ -816,6 +816,30 @@ fn scan_error_response(error: ScanError) -> (StatusCode, Json<Value>) {
                 "code": "query_failed"
             })),
         ),
+        ScanError::InvalidRequest(message) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "status": "error",
+                "error": message,
+                "code": "invalid_request"
+            })),
+        ),
+        ScanError::Busy => (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({
+                "status": "error",
+                "error": "Too many scans are already running; retry later",
+                "code": "scan_busy"
+            })),
+        ),
+        ScanError::Timeout => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(json!({
+                "status": "error",
+                "error": "Scan exceeded its time limit",
+                "code": "scan_timeout"
+            })),
+        ),
     }
 }
 
@@ -1263,6 +1287,7 @@ mod tests {
             health_check: None,
             audit: None,
             logging: None,
+            masking: None,
         };
         let state = AppState::new_for_test(config, "proxy.yaml".to_string());
 
@@ -1294,6 +1319,7 @@ mod tests {
             health_check: None,
             audit: None,
             logging: None,
+            masking: None,
         };
         let state = AppState::new_for_test(config, config_path);
 
@@ -1329,6 +1355,7 @@ mod tests {
             health_check: None,
             audit: None,
             logging: None,
+            masking: None,
         };
         let state = AppState::new_for_test(config, config_path);
 
@@ -1480,6 +1507,7 @@ mod tests {
             health_check: None,
             audit: None,
             logging: None,
+            masking: None,
         };
         let state = AppState::new_for_test(config, "proxy.yaml".to_string());
 
@@ -1602,6 +1630,7 @@ mod tests {
             health_check: None,
             audit: None,
             logging: None,
+            masking: None,
         };
         let state = AppState::new_for_test(config, "proxy.yaml".to_string());
 
@@ -1639,6 +1668,19 @@ mod tests {
             .await
             .into_response();
         assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+    }
+
+    #[test]
+    fn scan_error_response_maps_new_errors() {
+        let (status, body) = scan_error_response(ScanError::Busy);
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(body.0["code"], "scan_busy");
+        let (status, body) = scan_error_response(ScanError::Timeout);
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(body.0["code"], "scan_timeout");
+        let (status, body) = scan_error_response(ScanError::InvalidRequest("x".into()));
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body.0["code"], "invalid_request");
     }
 
     #[tokio::test]

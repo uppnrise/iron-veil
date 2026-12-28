@@ -20,8 +20,8 @@ Phase H2 — correctness of what is already claimed:
 8. Handle PG `CancelRequest` (80877102) and `GSSENCRequest` explicitly; today they are parsed as Startup. (V)
 9. Bound allocations: cap PG/MySQL message length before `reserve` (`postgres.rs:95-98,150-153`), add a startup-read timeout, and a sane default `max_connections`. (V)
 10. `accept()?` at `main.rs:575` ends the whole proxy on transient errors (e.g. EMFILE): log and continue. (V)
-11. `db_scanner`: escape/parameterize connection-string fields (`db_scanner.rs:292`, credential/host injection → SSRF), escape identifiers (`:441`), cap `sample_size`, add timeout and concurrency limit, fix multibyte slicing panic in `mask_sample` (`:610`). (V)
-12. Fail-closed option for masking failures: `masking.on_error: passthrough | drop_connection` (today the `json` strategy forwards the raw value on parse failure, `interceptor.rs:293`). (V)
+11. (DONE in H2b) `db_scanner`: escape/parameterize connection-string fields (`db_scanner.rs:292`, credential/host injection → SSRF), escape identifiers (`:441`), cap `sample_size`, add timeout and concurrency limit, fix multibyte slicing panic in `mask_sample` (`:610`). (V)
+12. (DONE in H2b) Fail-closed option for masking failures: `masking.on_error: passthrough | drop_connection` (today the `json` strategy forwards the raw value on parse failure, `interceptor.rs:293`). (V)
 
 Phase H3 — foundations the feature specs depend on:
 13. `SessionCtx { user, database, protocol, client_addr }` captured per connection from the PG StartupMessage and MySQL HandshakeResponse (currently forwarded/dropped without being kept: `main.rs:1028`, `1204`).
